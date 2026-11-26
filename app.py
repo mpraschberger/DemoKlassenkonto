@@ -581,11 +581,11 @@ class PDF(FPDF):
     def footer(self):
         self.set_y(-15); self.set_font('Arial', 'I', 8); self.cell(0, 10, f'Seite {self.page_no()}', 0, 0, 'C')
 
-def create_student_access_pdf(student, balance=0.0, iban="", bic="", recipient=""):
-    """Erstellt ein sofort weitergebbares Datenblatt mit aktuellen Schüler- und Zugangsdaten."""
+def create_student_access_pdf(student, balance=0.0, iban="", bic="", recipient="", transactions=None):
+    """Erstellt ein weitergebbares PDF mit Zugangsdaten und allen Kontobewegungen."""
     name = str(student.get("Name", "")).strip()
     klasse = str(student.get("Klasse", "")).strip()
-    student_id = str(student.get("ID", "")).strip()
+    student_id = str(student.get("ID", "")).replace(".0", "").strip().upper()
     access_code = str(student.get("Zugangscode", "")).strip()
     email = str(student.get("Email", "")).strip()
     app_link = f"{APP_URL}/?code={access_code}" if access_code else APP_URL
@@ -601,51 +601,77 @@ def create_student_access_pdf(student, balance=0.0, iban="", bic="", recipient="
 
     def row(label, value):
         safe = str(value).encode("latin-1", "replace").decode("latin-1")
-        pdf.set_font("Arial", "B", 11)
-        pdf.cell(48, 9, label, 1)
-        pdf.set_font("Arial", "", 11)
-        pdf.cell(0, 9, safe, 1, 1)
+        pdf.set_font("Arial", "B", 11); pdf.cell(48, 9, label, 1)
+        pdf.set_font("Arial", "", 11); pdf.cell(0, 9, safe, 1, 1)
 
-    row("Name", name)
-    row("Klasse", klasse)
-    row("Schueler-ID", student_id)
-    if email and email.lower() not in ("nan", "none"):
-        row("E-Mail", email)
+    row("Name", name); row("Klasse", klasse); row("Schueler-ID", student_id)
+    if email and email.lower() not in ("nan", "none"): row("E-Mail", email)
     row("Zugangscode", access_code or "Kein Zugangscode vorhanden")
     row("Kontostand", f"{float(balance):.2f} EUR")
-    if iban and str(iban).lower() not in ("nan", "none"):
-        row("IBAN", iban)
-    if bic and str(bic).lower() not in ("nan", "none"):
-        row("BIC", bic)
-    if recipient and str(recipient).lower() not in ("nan", "none"):
-        row("Empfaenger", recipient)
+    if iban and str(iban).lower() not in ("nan", "none"): row("IBAN", iban)
+    if bic and str(bic).lower() not in ("nan", "none"): row("BIC", bic)
+    if recipient and str(recipient).lower() not in ("nan", "none"): row("Empfaenger", recipient)
     row("Verwendungszweck", f"{student_id} {name}")
 
-    pdf.ln(6)
-    pdf.set_font("Arial", "B", 12)
-    pdf.cell(0, 8, "Direkter Zugang", 0, 1)
+    pdf.ln(6); pdf.set_font("Arial", "B", 12); pdf.cell(0, 8, "Direkter Zugang", 0, 1)
     pdf.set_font("Arial", "", 9)
-    link_print = app_link.encode("latin-1", "replace").decode("latin-1")
-    pdf.multi_cell(0, 5, link_print)
-
+    pdf.multi_cell(0, 5, app_link.encode("latin-1", "replace").decode("latin-1"))
     qr = segno.make(app_link, error="M")
     with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
-        qr.save(tmp, kind="png", scale=7)
-        qr_path = tmp.name
+        qr.save(tmp, kind="png", scale=7); qr_path = tmp.name
     try:
-        pdf.image(qr_path, x=72, y=pdf.get_y() + 4, w=65, h=65)
-        pdf.set_y(pdf.get_y() + 73)
+        pdf.image(qr_path, x=72, y=pdf.get_y() + 4, w=65, h=65); pdf.set_y(pdf.get_y() + 73)
     finally:
-        try:
-            os.remove(qr_path)
-        except Exception:
-            pass
-
+        try: os.remove(qr_path)
+        except Exception: pass
     pdf.set_font("Arial", "", 9)
     pdf.multi_cell(0, 5, "QR-Code mit dem Smartphone scannen. Der Zugangscode wird im Link bereits eingetragen.")
+
+    # Vollständige Kontobewegungen auf eigenen Seiten
+    pdf.add_page()
+    pdf.set_font("Arial", "B", 15)
+    pdf.cell(0, 10, "Alle Kontobewegungen", 0, 1)
+    pdf.set_font("Arial", "", 9)
+    pdf.cell(0, 6, f"{name} - {klasse} - ID {student_id}", 0, 1)
     pdf.ln(3)
-    pdf.set_font("Arial", "B", 9)
-    pdf.multi_cell(0, 5, "Vertraulich: Dieses Datenblatt enthaelt persoenliche Zugangsdaten. Nur an die berechtigte Familie weitergeben.")
+
+    tx = transactions.copy() if transactions is not None else pd.DataFrame()
+    if not tx.empty:
+        if "Betrag" not in tx.columns: tx["Betrag"] = 0.0
+        tx["Betrag"] = pd.to_numeric(tx["Betrag"], errors="coerce").fillna(0.0)
+        sort_cols = [c for c in ["Datum", "Zeitstempel"] if c in tx.columns]
+        if sort_cols: tx = tx.sort_values(sort_cols)
+        running = 0.0
+
+        def table_header():
+            pdf.set_font("Arial", "B", 8)
+            pdf.cell(25, 7, "Datum", 1)
+            pdf.cell(87, 7, "Beschreibung", 1)
+            pdf.cell(31, 7, "Betrag", 1, 0, "R")
+            pdf.cell(31, 7, "Kontostand", 1, 1, "R")
+            pdf.set_font("Arial", "", 8)
+        table_header()
+        for _, movement in tx.iterrows():
+            if pdf.get_y() > 270:
+                pdf.add_page(); table_header()
+            amount = float(movement.get("Betrag", 0.0)); running += amount
+            date_text = format_date_display(movement.get("Datum", ""))
+            description = str(movement.get("Beschreibung", "")).encode("latin-1", "replace").decode("latin-1")
+            if str(movement.get("Status", "")).strip():
+                description += f" [{str(movement.get('Status', '')).strip()}]"
+            pdf.cell(25, 7, str(date_text)[:14], 1)
+            pdf.cell(87, 7, description[:52], 1)
+            pdf.cell(31, 7, f"{amount:.2f} EUR", 1, 0, "R")
+            pdf.cell(31, 7, f"{running:.2f} EUR", 1, 1, "R")
+        pdf.ln(4); pdf.set_font("Arial", "B", 11)
+        pdf.cell(143, 8, "Aktueller Kontostand", 1)
+        pdf.cell(31, 8, f"{float(balance):.2f} EUR", 1, 1, "R")
+    else:
+        pdf.set_font("Arial", "", 10); pdf.cell(0, 8, "Keine Kontobewegungen vorhanden.", 0, 1)
+        pdf.set_font("Arial", "B", 11); pdf.cell(0, 8, f"Aktueller Kontostand: {float(balance):.2f} EUR", 0, 1)
+
+    pdf.ln(5); pdf.set_font("Arial", "B", 9)
+    pdf.multi_cell(0, 5, "Vertraulich: Dieses Datenblatt enthaelt persoenliche Zugangsdaten und Kontoinformationen. Nur an die berechtigte Familie weitergeben.")
     return pdf.output(dest="S").encode("latin-1")
 
 
@@ -669,11 +695,13 @@ def create_all_student_access_zip(students, bookings, classes):
         for _, student in students.sort_values(["Klasse", "Name"]).iterrows():
             sid = str(student.get("ID", "")).replace(".0", "").strip().upper()
             info = class_lookup.get(str(student.get("Klasse", "")).strip(), {})
+            student_transactions = booking_data[booking_data["ID"] == sid].copy() if not booking_data.empty else pd.DataFrame()
             pdf_bytes = create_student_access_pdf(
                 student, balances.get(sid, 0.0),
                 info.get("IBAN", "") if hasattr(info, "get") else "",
                 info.get("BIC", "") if hasattr(info, "get") else "",
                 info.get("Empfaenger", "") if hasattr(info, "get") else "",
+                student_transactions,
             )
             safe_name = re.sub(r"[^A-Za-z0-9ÄÖÜäöüß_-]+", "_", str(student.get("Name", ""))).strip("_") or sid
             safe_class = re.sub(r"[^A-Za-z0-9_-]+", "_", str(student.get("Klasse", ""))).strip("_")
@@ -3579,12 +3607,14 @@ Admin;Frau Sekretariat;;;;
                     _balance = pd.to_numeric(_b.loc[_b['ID'] == _sid, 'Betrag'], errors='coerce').fillna(0.0).sum()
                 else:
                     _balance = 0.0
+                _student_transactions = _b[_b['ID'] == _sid].copy() if '_b' in locals() else pd.DataFrame()
                 _single_pdf = create_student_access_pdf(
                     _selected,
                     _balance,
                     _selected.get('IBAN', ''),
                     _selected.get('BIC', ''),
-                    _selected.get('Empfaenger', '')
+                    _selected.get('Empfaenger', ''),
+                    _student_transactions
                 )
                 _safe_student_name = re.sub(r'[^A-Za-z0-9ÄÖÜäöüß_-]+', '_', str(_selected['Name'])).strip('_')
                 st.download_button(
@@ -3605,7 +3635,7 @@ Admin;Frau Sekretariat;;;;
                     file_name=f"Schueler_Zugangsdaten_{datetime.now().strftime('%Y-%m-%d')}.zip",
                     mime="application/zip"
                 )
-                st.caption("Jedes PDF enthält Name, Klasse, Schüler-ID, aktuellen Kontostand, Zugangscode, Direktlink, QR-Code sowie vorhandene Zahlungsdaten. Passwörter können nicht ausgegeben werden, weil sie nur als Hash gespeichert sind.")
+                st.caption("Jedes PDF enthält Name, Klasse, Schüler-ID, aktuellen Kontostand, Zugangscode, Direktlink, QR-Code, vorhandene Zahlungsdaten und alle Kontobewegungen mit laufendem Kontostand. Passwörter können nicht ausgegeben werden, weil sie nur als Hash gespeichert sind.")
 
                 col_d1, col_d2 = st.columns(2)
                 
