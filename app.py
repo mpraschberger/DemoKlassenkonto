@@ -681,8 +681,31 @@ def create_student_access_pdf(student, balance=0.0, iban="", bic="", recipient="
     if not tx.empty:
         if "Betrag" not in tx.columns: tx["Betrag"] = 0.0
         tx["Betrag"] = pd.to_numeric(tx["Betrag"], errors="coerce").fillna(0.0)
-        sort_cols = [c for c in ["Datum", "Zeitstempel"] if c in tx.columns]
-        if sort_cols: tx = tx.sort_values(sort_cols)
+        # Datumswerte nicht als Text sortieren: Im Bestand kommen mehrere Formate vor
+        # (z. B. 2026.09.28, 2026-09-28, 28.09.2026). Zuerst zuverlässig parsen.
+        if "Datum" in tx.columns:
+            _date_raw = tx["Datum"].astype(str).str.strip()
+            _date_iso = pd.to_datetime(_date_raw, format="%Y-%m-%d", errors="coerce")
+            _date_dotted_iso = pd.to_datetime(_date_raw, format="%Y.%m.%d", errors="coerce")
+            _date_eu = pd.to_datetime(_date_raw, format="%d.%m.%Y", errors="coerce")
+            tx["_SortDatum"] = _date_iso.fillna(_date_dotted_iso).fillna(_date_eu)
+        else:
+            tx["_SortDatum"] = pd.NaT
+
+        if "Zeitstempel" in tx.columns:
+            tx["_SortZeit"] = pd.to_datetime(tx["Zeitstempel"], errors="coerce", dayfirst=True)
+        else:
+            tx["_SortZeit"] = pd.NaT
+
+        # Älteste Buchung zuerst. Bei gleichem Datum entscheidet der Zeitstempel,
+        # danach die ursprüngliche Reihenfolge als stabiler Fallback.
+        tx["_SortOriginal"] = range(len(tx))
+        tx = tx.sort_values(
+            ["_SortDatum", "_SortZeit", "_SortOriginal"],
+            ascending=[True, True, True],
+            na_position="last",
+            kind="stable"
+        )
         running = 0.0
 
         def table_header():
