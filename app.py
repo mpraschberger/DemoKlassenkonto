@@ -2421,33 +2421,23 @@ def render_booking_ui(is_teacher=False, preselected_class=None, multi_class=True
 if menu == "Lehrer" and user_role in ["Lehrer", "Admin"]:
     st.header(f"🧾 Finanzen (Lehrer) - {user_name}")
 
-    # Klassenvorstand-Heuristik:
-    # - Lehrer mit eingetragener Klasse (user_klasse) => KV
-    # - Admin sieht ebenfalls Klassenumsätze
+    # Zugeordnete Klassen werden weiterhin für Schüler-Akte und Kontostände benötigt.
     kv_classes = [c.strip() for c in str(user_klasse).split(",") if c and str(c).strip() and str(c).strip().lower() != "nan"]
     is_kv = (user_role == "Admin") or (len(kv_classes) > 0)
 
-    tab_labels = ["✍️ Buchen", "🧾 Meine Umsätze"]
-
-    if is_kv:
-        tab_labels.append("🏫 Klassenumsätze")
-
-    tab_labels.append("📂 Schüler-Akte")
-    tab_labels.append("📊 Kontostände & Verlauf")
+    tab_labels = [
+        "✍️ Buchen",
+        "🧾 Meine Umsätze",
+        "📂 Schüler-Akte",
+        "📊 Kontostände & Verlauf",
+    ]
 
     tabs = st.tabs(tab_labels)
 
     tab_buchen = tabs[0]
     tab_meine = tabs[1]
-
-    if is_kv:
-        tab_klasse = tabs[2]
-        tab_akte = tabs[3]
-        tab_ueberblick = tabs[4]
-    else:
-        tab_klasse = None
-        tab_akte = tabs[2]
-        tab_ueberblick = tabs[3]
+    tab_akte = tabs[2]
+    tab_ueberblick = tabs[3]
     
     with tab_akte:
 
@@ -2534,20 +2524,6 @@ if menu == "Lehrer" and user_role in ["Lehrer", "Admin"]:
         if not df_my.empty and 'Erfasst_Von' in df_my.columns:
             df_my = df_my[df_my['Erfasst_Von'].astype(str) == str(user_name)]
         _show_umsatz_table(df_my, key_prefix=f"meine_umsaetze_{user_name}")
-
-    if is_kv and tab_klasse is not None:
-        with tab_klasse:
-            st.subheader("Klassenumsätze")
-            # Klasse wählen (bei mehreren KV-Klassen)
-            sel_kv = kv_classes[0] if len(kv_classes) == 1 else st.selectbox("Klasse", kv_classes, key="kv_sel_klasse")
-
-            if sel_kv:
-                curr_stud = df_stamm[(df_stamm['Klasse'] == sel_kv) & (df_stamm['Rolle'] == 'Schüler')].sort_values('Name')
-                sv_list = curr_stud['ID'].astype(str).tolist() if not curr_stud.empty else []
-                df_cls = df_buch[df_buch['ID'].isin(sv_list)].copy() if (df_buch is not None and sv_list) else pd.DataFrame()
-                _show_umsatz_table(df_cls, key_prefix=f"klassen_umsaetze_{sel_kv}")
-            else:
-                st.info("Keine Klasse hinterlegt.")
 
     with tab_ueberblick:
         st.subheader("Kontostände")
