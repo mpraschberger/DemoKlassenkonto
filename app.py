@@ -756,6 +756,83 @@ def create_student_access_pdf(student, balance=0.0, iban="", bic="", recipient="
     return pdf.output(dest="S").encode("latin-1")
 
 
+def create_mail_merge_export(students, bookings, classes):
+    """Eine Google-Sheets-Zeile pro Schüler mit allen Feldern für einen Serienbrief."""
+    student_data = students.copy() if students is not None else pd.DataFrame()
+    booking_data = bookings.copy() if bookings is not None else pd.DataFrame()
+    class_data = classes.copy() if classes is not None else pd.DataFrame()
+
+    for col in ["ID", "Name", "Klasse", "Email", "Zugangscode"]:
+        if col not in student_data.columns:
+            student_data[col] = ""
+    student_data["ID"] = student_data["ID"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip().str.upper()
+
+    if not booking_data.empty:
+        if "ID" not in booking_data.columns: booking_data["ID"] = ""
+        if "Betrag" not in booking_data.columns: booking_data["Betrag"] = 0.0
+        booking_data["ID"] = booking_data["ID"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip().str.upper()
+        booking_data["Betrag"] = pd.to_numeric(booking_data["Betrag"], errors="coerce").fillna(0.0)
+
+    class_lookup = {}
+    if not class_data.empty and "Klasse" in class_data.columns:
+        class_lookup = {str(r.get("Klasse", "")).strip(): r for _, r in class_data.iterrows()}
+
+    rows = []
+    for _, student in student_data.sort_values(["Klasse", "Name"]).iterrows():
+        sid = str(student.get("ID", "")).strip().upper()
+        name = str(student.get("Name", "")).strip()
+        klasse = str(student.get("Klasse", "")).strip()
+        code = str(student.get("Zugangscode", "")).strip()
+        info = class_lookup.get(klasse, {})
+        iban = str(info.get("IBAN", "")).strip() if hasattr(info, "get") else ""
+        bic = str(info.get("BIC", "")).strip() if hasattr(info, "get") else ""
+        recipient = str(info.get("Empfaenger", "")).strip() if hasattr(info, "get") else ""
+        if iban.lower() in ("nan", "none"): iban = ""
+        if bic.lower() in ("nan", "none"): bic = ""
+        if recipient.lower() in ("nan", "none"): recipient = ""
+
+        tx = booking_data[booking_data["ID"] == sid].copy() if not booking_data.empty else pd.DataFrame()
+        balance = float(tx["Betrag"].sum()) if not tx.empty else 0.0
+        movements = []
+        if not tx.empty:
+            tx["_Datum"] = pd.to_datetime(tx.get("Datum", ""), errors="coerce", dayfirst=True)
+            if "Zeitstempel" in tx.columns:
+                tx["_Zeit"] = pd.to_datetime(tx["Zeitstempel"], errors="coerce", dayfirst=True)
+            else:
+                tx["_Zeit"] = pd.NaT
+            tx = tx.sort_values(["_Datum", "_Zeit"], kind="stable", na_position="last")
+            running = 0.0
+            for _, movement in tx.iterrows():
+                amount = float(movement.get("Betrag", 0.0)); running += amount
+                sign = "+" if amount >= 0 else ""
+                date_text = format_date_display(movement.get("Datum", ""))
+                desc = str(movement.get("Beschreibung", "")).replace("\n", " ").strip()
+                status = str(movement.get("Status", "")).strip()
+                status_text = f" [{status}]" if status else ""
+                movements.append(f"{date_text} | {desc}{status_text} | {sign}{amount:.2f} EUR | Stand {running:.2f} EUR")
+
+        safe_name = re.sub(r"[^A-Za-z0-9ÄÖÜäöüß_-]+", "_", name).strip("_") or sid
+        rows.append({
+            "Name": name,
+            "Klasse": klasse,
+            "Schueler_ID": sid,
+            "Email": str(student.get("Email", "")).strip(),
+            "Zugangscode": code,
+            "App_Link": f"{APP_URL}/?code={code}" if code else APP_URL,
+            "Kontostand": round(balance, 2),
+            "Kontostand_Text": f"{balance:.2f} EUR",
+            "IBAN": iban,
+            "BIC": bic,
+            "Empfaenger": recipient,
+            "Verwendungszweck": f"{sid} {name}",
+            "Anzahl_Kontobewegungen": len(tx),
+            "Kontobewegungen_Serienbrief": "\n".join(movements) if movements else "Keine Kontobewegungen vorhanden.",
+            "PDF_Dateiname": f"{safe_name}_{sid}_Zugangsdaten.pdf",
+            "Stand": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        })
+    return pd.DataFrame(rows)
+
+
 def create_all_student_access_zip(students, bookings, classes, full_stammdaten=None):
     """Erstellt Schüler-PDFs und ein vollständiges CSV-Backup der aktuellen Tabellen."""
     out = io.BytesIO()
@@ -797,6 +874,22 @@ Schnelle Wiederherstellung:
 Wichtig: Trennzeichen ist Semikolon; Zeichensatz ist UTF-8 mit BOM.
 """
         archive.writestr("_WIEDERHERSTELLUNG/README_Wiederherstellung.txt", restore_info.encode("utf-8"))
+
+        serienbrief_df = create_mail_merge_export(students, bookings, classes)
+        archive.writestr(
+            "Serienbrief/Schueler_Serienbrief_Google_Sheets.csv",
+            serienbrief_df.to_csv(index=False, sep=";", decimal=",", encoding="utf-8-sig").encode("utf-8-sig")
+        )
+        serienbrief_info = """GOOGLE-SHEETS-SERIENBRIEF
+
+1. CSV in Google Sheets importieren.
+2. Trennzeichen: Semikolon.
+3. Jede Zeile entspricht einem Schüler.
+4. Kontobewegungen_Serienbrief enthält alle Buchungen als mehrzeiligen Text.
+5. App_Link kann direkt in E-Mail-Vorlagen verwendet werden.
+6. PDF_Dateiname entspricht dem zugehörigen Schüler-PDF im ZIP.
+"""
+        archive.writestr("Serienbrief/README_Serienbrief.txt", serienbrief_info.encode("utf-8"))
 
         for _, student in students.sort_values(["Klasse", "Name"]).iterrows():
             sid = str(student.get("ID", "")).replace(".0", "").strip().upper()
@@ -3581,6 +3674,22 @@ Admin;Frau Sekretariat;;;;
                     file_name=f"Schueler_Zugangsdaten_{datetime.now().strftime('%Y-%m-%d')}.zip",
                     mime="application/zip"
                 )
+
+                _serienbrief_df = create_mail_merge_export(_all_students, df_buch, df_klassen)
+                _serienbrief_csv = _serienbrief_df.to_csv(
+                    index=False, sep=';', decimal=',', encoding='utf-8-sig'
+                ).encode('utf-8-sig')
+                st.download_button(
+                    "📨 Serienbrief-Daten für Google Sheets herunterladen",
+                    data=_serienbrief_csv,
+                    file_name=f"Schueler_Serienbrief_Google_Sheets_{datetime.now().strftime('%Y-%m-%d')}.csv",
+                    mime="text/csv"
+                )
+                with st.expander("Verfügbare Serienbrief-Felder"):
+                    st.code("""{{Name}}  {{Klasse}}  {{Schueler_ID}}  {{Email}}  {{Zugangscode}}
+{{App_Link}}  {{Kontostand_Text}}  {{IBAN}}  {{BIC}}  {{Empfaenger}}
+{{Verwendungszweck}}  {{Kontobewegungen_Serienbrief}}  {{PDF_Dateiname}}""")
+                    st.caption("Die CSV hat genau eine Zeile pro Schüler. Kontobewegungen_Serienbrief enthält alle Buchungen chronologisch als mehrzeiligen Text.")
                 st.caption("Jedes PDF enthält Name, Klasse, Schüler-ID, aktuellen Kontostand, Zugangscode, Direktlink, QR-Code, vorhandene Zahlungsdaten und alle Kontobewegungen mit laufendem Kontostand sowie einen klar getrennten grünen Bank-QR-Code zur Einzahlung. Eingänge sind grün, Ausgaben rot dargestellt. Passwörter können nicht ausgegeben werden, weil sie nur als Hash gespeichert sind.")
 
                 col_d1, col_d2 = st.columns(2)
