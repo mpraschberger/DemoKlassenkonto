@@ -1277,21 +1277,9 @@ def perform_jahreswechsel(df_buch, df_stamm, action_map: dict, max_grade: int = 
         df_b["ID"] = df_b["ID"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip().str.upper()
         df_b["Betrag"] = pd.to_numeric(df_b["Betrag"], errors="coerce").fillna(0.0)
 
-        # 1. Vollständige Kontoauszüge VOR dem Zurücksetzen erzeugen.
-        pdf_buffer = io.BytesIO()
+        # PDFs werden bewusst nicht hier erzeugt. Der separate Download-Button
+        # erstellt das ZIP nur auf ausdrücklichen Klick. So bleibt der Neustart schnell.
         pdf_count = 0
-        with zipfile.ZipFile(pdf_buffer, "w", zipfile.ZIP_DEFLATED) as pdf_zip:
-            students = df_s[df_s["Rolle"].astype(str).str.strip().str.lower().isin(["schüler", "schueler"])].copy()
-            for _, student in students.iterrows():
-                sid = str(student["ID"]).strip().upper()
-                transactions = df_b[df_b["ID"] == sid].copy()
-                if not transactions.empty:
-                    transactions = transactions.sort_values(["Datum", "Zeitstempel"] if "Zeitstempel" in transactions.columns else ["Datum"])
-                pdf_bytes = create_pdf_report(str(student["Name"]), str(student["Klasse"]), transactions, id_val=sid)
-                safe_name = re.sub(r'[^A-Za-z0-9ÄÖÜäöüß_-]+', '_', str(student["Name"])).strip('_') or sid
-                pdf_zip.writestr(f"{safe_name}_{sid}_Kontoauszug.pdf", pdf_bytes)
-                pdf_count += 1
-        pdf_zip_bytes = pdf_buffer.getvalue()
 
         # 2. Schüler aus Austrittsklassen entfernen, alle anderen Klassen hochstufen.
         is_student = df_s["Rolle"].astype(str).str.strip().str.lower().isin(["schüler", "schueler"])
@@ -1349,8 +1337,6 @@ def perform_jahreswechsel(df_buch, df_stamm, action_map: dict, max_grade: int = 
         return True, {
             "uebertraege": int(len(df_new_buch)), "ausgetreten": exited_count,
             "stamm_gesamt": int(len(df_s2)), "pdf_anzahl": pdf_count,
-            "pdf_zip": pdf_zip_bytes,
-            "pdf_zip_name": f"Kontoauszuege_{now.strftime('%Y-%m-%d')}.zip",
         }
     except Exception as exc:
         return False, str(exc)
@@ -3918,15 +3904,35 @@ Admin;Frau Sekretariat;;;;
         _sjw_students = df_stamm[
             df_stamm['Rolle'].astype(str).str.strip().str.lower().isin(['schüler', 'schueler'])
         ].copy()
-        _sjw_zip, _sjw_count = create_all_student_access_zip(_sjw_students, df_buch, df_klassen)
-        st.download_button(
-            f'📦 Alle {_sjw_count} Schüler mit Zugangsdaten und Kontobewegungen herunterladen',
-            data=_sjw_zip,
-            file_name=f"Schuelerunterlagen_vor_Schuljahreswechsel_{datetime.now().strftime('%Y-%m-%d')}.zip",
-            mime='application/zip',
-            key='sjw_all_students_zip'
-        )
-        st.caption('Dieser Download ist identisch mit dem Gesamtdownload unter Zugangs-Daten und enthält pro Schüler ein PDF mit Zugangsdaten, QR-Codes, Zahlungsdaten und allen Kontobewegungen.')
+        _sjw_count = len(_sjw_students)
+
+        # Das Erstellen vieler PDFs ist teuer. Deshalb erst nach einem eigenen Klick
+        # erzeugen und anschließend im Session-State für den Download bereithalten.
+        if 'sjw_students_zip' not in st.session_state:
+            st.session_state['sjw_students_zip'] = b''
+        if 'sjw_students_zip_name' not in st.session_state:
+            st.session_state['sjw_students_zip_name'] = ''
+
+        if st.button(
+            f'📦 ZIP für alle {_sjw_count} Schüler jetzt erstellen',
+            key='sjw_prepare_all_students_zip'
+        ):
+            with st.spinner(f'Erstelle {_sjw_count} PDFs mit Kontobewegungen und QR-Codes ...'):
+                _sjw_zip, _created_count = create_all_student_access_zip(_sjw_students, df_buch, df_klassen)
+                st.session_state['sjw_students_zip'] = _sjw_zip
+                st.session_state['sjw_students_zip_name'] = f"Schuelerunterlagen_vor_Schuljahreswechsel_{datetime.now().strftime('%Y-%m-%d')}.zip"
+                st.session_state['sjw_students_zip_count'] = _created_count
+            st.success(f'{_created_count} Schüler-PDFs wurden erstellt. Das ZIP kann jetzt heruntergeladen werden.')
+
+        if st.session_state.get('sjw_students_zip'):
+            st.download_button(
+                f"⬇️ Fertiges ZIP herunterladen ({st.session_state.get('sjw_students_zip_count', _sjw_count)} Schüler)",
+                data=st.session_state['sjw_students_zip'],
+                file_name=st.session_state.get('sjw_students_zip_name', 'Schuelerunterlagen.zip'),
+                mime='application/zip',
+                key='sjw_download_all_students_zip'
+            )
+        st.caption('Das ZIP wird nur auf Klick erzeugt. Das Öffnen der Seite und der eigentliche Neustart erzeugen keine PDFs mehr.')
 
         # Bei Austritt wird der Endsaldo im PDF dokumentiert; ein Archiv-Saldo-Check entfällt.
 
@@ -3951,14 +3957,7 @@ Admin;Frau Sekretariat;;;;
                     success, info = perform_jahreswechsel(df_buch, df_stamm, action_map, max_grade=4)
                 if success:
                     st.success(f"Erfolgreich! {info.get('uebertraege',0)} Überträge, {info.get('ausgetreten',0)} Austritte.")
-                    st.info(f"{info.get('pdf_anzahl',0)} Kontoauszüge wurden erstellt. Bitte ZIP jetzt herunterladen und sicher ablegen.")
-                    st.download_button(
-                        "📥 Alle Kontoauszüge als ZIP herunterladen",
-                        data=info.get("pdf_zip", b""),
-                        file_name=info.get("pdf_zip_name", "Kontoauszuege.zip"),
-                        mime="application/zip",
-                        type="primary"
-                    )
+                    st.info(f"Stammdaten neu: {info.get('stamm_gesamt',0)} Einträge. Der Schuljahreswechsel wurde ohne erneute PDF-Erstellung durchgeführt.")
                     st.balloons()
                 else:
                     # Fehlerdetails (Saldo-Block oder Preview)
