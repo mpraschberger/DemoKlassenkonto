@@ -624,8 +624,42 @@ def create_student_access_pdf(student, balance=0.0, iban="", bic="", recipient="
     finally:
         try: os.remove(qr_path)
         except Exception: pass
-    pdf.set_font("Arial", "", 9)
-    pdf.multi_cell(0, 5, "QR-Code mit dem Smartphone scannen. Der Zugangscode wird im Link bereits eingetragen.")
+    pdf.set_font("Arial", "B", 9)
+    pdf.set_text_color(30, 80, 170)
+    pdf.multi_cell(0, 5, "BLAUER BEREICH: Dieser QR-Code ist ausschliesslich fuer den Zugang zur Klassenkonto-App.")
+    pdf.set_text_color(0, 0, 0)
+
+    # Separater, deutlich grün gekennzeichneter EPC-QR-Code für Einzahlungen.
+    if iban and bic and student_id and str(iban).lower() not in ("nan", "none"):
+        pdf.add_page()
+        pdf.set_fill_color(225, 245, 230)
+        pdf.set_draw_color(35, 145, 70)
+        pdf.rect(12, 14, 186, 128, "DF")
+        pdf.set_xy(18, 20)
+        pdf.set_text_color(20, 120, 55)
+        pdf.set_font("Arial", "B", 17)
+        pdf.cell(0, 10, "EINZAHLUNG AUF DAS KLASSENKONTO", 0, 1, "C")
+        pdf.set_x(18); pdf.set_font("Arial", "B", 11)
+        pdf.cell(0, 7, "GRUENER BEREICH: Bank-QR-Code fuer eine Ueberweisung", 0, 1, "C")
+        pdf.set_text_color(0, 0, 0)
+        payment_text = f"{student_id} {name}"
+        payment_qr = generate_epc_qr(str(iban).replace(" ", ""), str(bic).replace(" ", ""), str(recipient), 0.00, payment_text)
+        if payment_qr:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
+                tmp.write(payment_qr.getvalue()); payment_qr_path = tmp.name
+            try:
+                pdf.image(payment_qr_path, x=72, y=43, w=65, h=65)
+            finally:
+                try: os.remove(payment_qr_path)
+                except Exception: pass
+        pdf.set_xy(18, 111); pdf.set_font("Arial", "", 10)
+        pdf.cell(0, 6, f"Empfaenger: {str(recipient)[:55]}", 0, 1, "C")
+        pdf.set_x(18); pdf.cell(0, 6, f"IBAN: {str(iban)}   BIC: {str(bic)}", 0, 1, "C")
+        pdf.set_x(18); pdf.set_font("Arial", "B", 10)
+        pdf.cell(0, 6, f"Verwendungszweck: {payment_text}".encode("latin-1", "replace").decode("latin-1"), 0, 1, "C")
+        pdf.set_x(18); pdf.set_font("Arial", "", 9)
+        pdf.cell(0, 6, "Der Betrag kann in der Banking-App frei eingegeben werden.", 0, 1, "C")
+        pdf.set_draw_color(0, 0, 0)
 
     # Vollständige Kontobewegungen auf eigenen Seiten
     pdf.add_page()
@@ -633,7 +667,12 @@ def create_student_access_pdf(student, balance=0.0, iban="", bic="", recipient="
     pdf.cell(0, 10, "Alle Kontobewegungen", 0, 1)
     pdf.set_font("Arial", "", 9)
     pdf.cell(0, 6, f"{name} - {klasse} - ID {student_id}", 0, 1)
-    pdf.ln(3)
+    pdf.ln(2)
+    pdf.set_font("Arial", "B", 9)
+    pdf.set_text_color(0, 145, 55); pdf.cell(52, 6, "+ EINGANG / GUTHABEN", 0)
+    pdf.set_text_color(200, 35, 35); pdf.cell(52, 6, "- AUSGABE / BELASTUNG", 0)
+    pdf.set_text_color(0, 0, 0); pdf.cell(0, 6, "Schwarz: laufender Kontostand", 0, 1)
+    pdf.ln(2)
 
     tx = transactions.copy() if transactions is not None else pd.DataFrame()
     if not tx.empty:
@@ -659,13 +698,29 @@ def create_student_access_pdf(student, balance=0.0, iban="", bic="", recipient="
             description = str(movement.get("Beschreibung", "")).encode("latin-1", "replace").decode("latin-1")
             if str(movement.get("Status", "")).strip():
                 description += f" [{str(movement.get('Status', '')).strip()}]"
-            pdf.cell(25, 7, str(date_text)[:14], 1)
-            pdf.cell(87, 7, description[:52], 1)
-            pdf.cell(31, 7, f"{amount:.2f} EUR", 1, 0, "R")
-            pdf.cell(31, 7, f"{running:.2f} EUR", 1, 1, "R")
+            # Zusätzlich zu Rot/Grün zeigen +/− und ein heller Zeilenhintergrund die Buchungsart.
+            if amount >= 0:
+                pdf.set_fill_color(232, 247, 235)
+                amount_color = (0, 145, 55)
+                amount_text = f"+{amount:.2f} EUR"
+            else:
+                pdf.set_fill_color(253, 235, 235)
+                amount_color = (200, 35, 35)
+                amount_text = f"{amount:.2f} EUR"
+            pdf.set_text_color(0, 0, 0)
+            pdf.cell(25, 7, str(date_text)[:14], 1, 0, "L", True)
+            pdf.cell(87, 7, description[:52], 1, 0, "L", True)
+            pdf.set_text_color(*amount_color)
+            pdf.set_font("Arial", "B", 8)
+            pdf.cell(31, 7, amount_text, 1, 0, "R", True)
+            pdf.set_text_color(0, 0, 0)
+            pdf.set_font("Arial", "", 8)
+            pdf.cell(31, 7, f"{running:.2f} EUR", 1, 1, "R", True)
         pdf.ln(4); pdf.set_font("Arial", "B", 11)
         pdf.cell(143, 8, "Aktueller Kontostand", 1)
+        pdf.set_text_color(*( (0, 145, 55) if float(balance) >= 0 else (200, 35, 35) ))
         pdf.cell(31, 8, f"{float(balance):.2f} EUR", 1, 1, "R")
+        pdf.set_text_color(0, 0, 0)
     else:
         pdf.set_font("Arial", "", 10); pdf.cell(0, 8, "Keine Kontobewegungen vorhanden.", 0, 1)
         pdf.set_font("Arial", "B", 11); pdf.cell(0, 8, f"Aktueller Kontostand: {float(balance):.2f} EUR", 0, 1)
@@ -3635,7 +3690,7 @@ Admin;Frau Sekretariat;;;;
                     file_name=f"Schueler_Zugangsdaten_{datetime.now().strftime('%Y-%m-%d')}.zip",
                     mime="application/zip"
                 )
-                st.caption("Jedes PDF enthält Name, Klasse, Schüler-ID, aktuellen Kontostand, Zugangscode, Direktlink, QR-Code, vorhandene Zahlungsdaten und alle Kontobewegungen mit laufendem Kontostand. Passwörter können nicht ausgegeben werden, weil sie nur als Hash gespeichert sind.")
+                st.caption("Jedes PDF enthält Name, Klasse, Schüler-ID, aktuellen Kontostand, Zugangscode, Direktlink, QR-Code, vorhandene Zahlungsdaten und alle Kontobewegungen mit laufendem Kontostand sowie einen klar getrennten grünen Bank-QR-Code zur Einzahlung. Eingänge sind grün, Ausgaben rot dargestellt. Passwörter können nicht ausgegeben werden, weil sie nur als Hash gespeichert sind.")
 
                 col_d1, col_d2 = st.columns(2)
                 
