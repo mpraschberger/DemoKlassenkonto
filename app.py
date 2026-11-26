@@ -630,7 +630,7 @@ def create_student_access_pdf(student, balance=0.0, iban="", bic="", recipient="
     pdf.set_text_color(0, 0, 0)
 
     # Separater, deutlich grün gekennzeichneter EPC-QR-Code für Einzahlungen.
-    if iban and bic and student_id and str(iban).lower() not in ("nan", "none"):
+    if iban and student_id and str(iban).strip().lower() not in ("", "nan", "none"):
         pdf.add_page()
         pdf.set_fill_color(225, 245, 230)
         pdf.set_draw_color(35, 145, 70)
@@ -643,7 +643,10 @@ def create_student_access_pdf(student, balance=0.0, iban="", bic="", recipient="
         pdf.cell(0, 7, "GRUENER BEREICH: Bank-QR-Code fuer eine Ueberweisung", 0, 1, "C")
         pdf.set_text_color(0, 0, 0)
         payment_text = f"{student_id} {name}"
-        payment_qr = generate_epc_qr(str(iban).replace(" ", ""), str(bic).replace(" ", ""), str(recipient), 0.00, payment_text)
+        clean_iban = str(iban).replace(" ", "").strip()
+        clean_bic = "" if str(bic).strip().lower() in ("", "nan", "none") else str(bic).replace(" ", "").strip()
+        clean_recipient = "MS Niederndorf" if str(recipient).strip().lower() in ("", "nan", "none") else str(recipient).strip()
+        payment_qr = generate_epc_qr(clean_iban, clean_bic, clean_recipient, 0.00, payment_text)
         if payment_qr:
             with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
                 tmp.write(payment_qr.getvalue()); payment_qr_path = tmp.name
@@ -653,8 +656,8 @@ def create_student_access_pdf(student, balance=0.0, iban="", bic="", recipient="
                 try: os.remove(payment_qr_path)
                 except Exception: pass
         pdf.set_xy(18, 111); pdf.set_font("Arial", "", 10)
-        pdf.cell(0, 6, f"Empfaenger: {str(recipient)[:55]}", 0, 1, "C")
-        pdf.set_x(18); pdf.cell(0, 6, f"IBAN: {str(iban)}   BIC: {str(bic)}", 0, 1, "C")
+        pdf.cell(0, 6, f"Empfaenger: {clean_recipient[:55]}", 0, 1, "C")
+        pdf.set_x(18); pdf.cell(0, 6, f"IBAN: {clean_iban}   BIC: {clean_bic or 'nicht erforderlich'}", 0, 1, "C")
         pdf.set_x(18); pdf.set_font("Arial", "B", 10)
         pdf.cell(0, 6, f"Verwendungszweck: {payment_text}".encode("latin-1", "replace").decode("latin-1"), 0, 1, "C")
         pdf.set_x(18); pdf.set_font("Arial", "", 9)
@@ -3636,7 +3639,7 @@ Admin;Frau Sekretariat;;;;
                 # Den Link zur App inkl. Code Parameter bauen
                 df_export['App_Link'] = df_export['Zugangscode'].apply(lambda c: f"{APP_URL}/?code={c}")
                 # Klasseninformationen ergänzen
-                kl_info = df_klassen[['Klasse', 'IBAN', 'Empfaenger']].copy()
+                kl_info = df_klassen[['Klasse', 'IBAN', 'BIC', 'Empfaenger']].copy()
 
                 df_export = df_export.merge(
                     kl_info,
