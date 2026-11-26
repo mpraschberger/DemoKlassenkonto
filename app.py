@@ -1090,14 +1090,14 @@ def preview_schuljahreswechsel(df_stamm: pd.DataFrame, df_klassen: pd.DataFrame,
       - PTSa, PTSb, PTSc (Abschlussklassen)
       - Historisch im Klassenblatt: *_alt (wird ignoriert)
 
-    action_map (optional): dict {"1a": "Aufstieg"|"Archiv"|"Keine"}.
-      - Wenn None: Standard: 1-3 Aufstieg, 4x + PTS Archiv.
+    action_map (optional): dict {"1a": "Aufstieg"|"Austritt"|"Keine"}.
+      - Wenn None: Standard: 1-3 Aufstieg, 4x + PTS Austritt.
 
     Rückgabe (dict):
       ok (bool)
       counts: schueler_total, schueler_promote, schueler_archiv
       invalid_students, invalid_staff_tokens, invalid_klassen
-      archive_list: Liste (ID/Name/Klasse) für Archiv
+      exit_list: Liste (ID/Name/Klasse) für Austritt
     """
     pat_num = re.compile(rf'^[1-{max_grade}][A-Za-z]$')
     def _norm(x):
@@ -1124,10 +1124,10 @@ def preview_schuljahreswechsel(df_stamm: pd.DataFrame, df_klassen: pd.DataFrame,
         if cc.lower().endswith('_alt'):
             return 'Keine'
         if _is_pts(cc):
-            return 'Archiv'
+            return 'Austritt'
         if pat_num.match(cc):
             g = int(cc[0])
-            return 'Archiv' if g >= max_grade else 'Aufstieg'
+            return 'Austritt' if g >= max_grade else 'Aufstieg'
         return 'Keine'
 
     def _action_for(cls: str) -> str:
@@ -1148,7 +1148,7 @@ def preview_schuljahreswechsel(df_stamm: pd.DataFrame, df_klassen: pd.DataFrame,
             'invalid_students': [],
             'invalid_staff_tokens': [],
             'invalid_klassen': [],
-            'archive_list': [],
+            'exit_list': [],
         }
 
     ds = df_stamm.copy()
@@ -1161,7 +1161,7 @@ def preview_schuljahreswechsel(df_stamm: pd.DataFrame, df_klassen: pd.DataFrame,
     stud = ds[is_student].copy()
     stud['Klasse_norm'] = stud['Klasse'].astype(str).apply(_norm)
 
-    archive_list = []
+    exit_list = []
     promote_cnt = 0
     archiv_cnt = 0
 
@@ -1174,9 +1174,9 @@ def preview_schuljahreswechsel(df_stamm: pd.DataFrame, df_klassen: pd.DataFrame,
             invalid_students.append({'Name': nm, 'ID': sid, 'Klasse': str(r.get('Klasse',''))})
             continue
         act = _action_for(cls)
-        if act == 'Archiv':
+        if act == 'Austritt':
             archiv_cnt += 1
-            archive_list.append({'ID': sid, 'Name': nm, 'Klasse': cls})
+            exit_list.append({'ID': sid, 'Name': nm, 'Klasse': cls})
         elif act == 'Aufstieg':
             promote_cnt += 1
 
@@ -1222,7 +1222,7 @@ def preview_schuljahreswechsel(df_stamm: pd.DataFrame, df_klassen: pd.DataFrame,
         'invalid_students': invalid_students,
         'invalid_staff_tokens': invalid_staff_tokens,
         'invalid_klassen': invalid_klassen,
-        'archive_list': archive_list,
+        'exit_list': exit_list,
     }
 def perform_jahreswechsel(df_buch, df_stamm, action_map: dict, max_grade: int = 4):
     """Startet ein neues Schuljahr ohne Archiv.
@@ -1249,8 +1249,8 @@ def perform_jahreswechsel(df_buch, df_stamm, action_map: dict, max_grade: int = 
             return f"{int(match.group('grade')) + 1}{match.group('suffix')}"
 
         actions = {class_key(k): str(v).strip() for k, v in (action_map or {}).items()}
-        # Abwärtskompatibilität: alte Auswahl "Archiv" wird als "Austritt" behandelt.
-        exit_classes = {k for k, v in actions.items() if v in ("Austritt", "Archiv")}
+        # Abwärtskompatibilität: Austrittsklassen werden aus den aktiven Stammdaten entfernt.
+        exit_classes = {k for k, v in actions.items() if v == "Austritt"}
         promote_classes = {k for k, v in actions.items() if v == "Aufstieg"}
 
         df_s = conn.read(worksheet="Stammdaten", ttl=0)
@@ -1354,139 +1354,6 @@ def perform_jahreswechsel(df_buch, df_stamm, action_map: dict, max_grade: int = 
         }
     except Exception as exc:
         return False, str(exc)
-
-def load_archiv_sheet():
-    """Lädt Worksheet 'Archiv'. Falls nicht vorhanden -> leeres DataFrame."""
-    cols = ["Rolle","Name","Klasse","ID","Email","Zugangscode","Passwort","Muss_Passwort_Aendern","Archiv_Datum","Archiv_Jahr","Archiv_Grund"]
-    try:
-        df_a = conn.read(worksheet="Archiv")
-        df_a.columns = df_a.columns.str.strip()
-        for c in cols:
-            if c not in df_a.columns: df_a[c] = ""
-        df_a["ID"] = df_a["ID"].astype(str).str.replace(r"\.0$","",regex=True).str.strip().str.upper()
-        df_a["Email"] = df_a["Email"].astype(str).str.strip().str.lower()
-        # Wunsch: In Spalte Archiv_Jahr steht das Datum der Archivierung
-        df_a["Archiv_Datum"] = df_a["Archiv_Datum"].astype(str).replace("nan", "")
-        df_a["Archiv_Jahr"] = df_a["Archiv_Jahr"].astype(str).replace("nan", "")
-        df_a.loc[df_a["Archiv_Jahr"].str.strip() == "", "Archiv_Jahr"] = df_a["Archiv_Datum"]
-        return df_a
-    except Exception:
-        return pd.DataFrame(columns=cols)
-
-def save_archiv_sheet(df_archiv: pd.DataFrame):
-    try:
-        conn.update(worksheet="Archiv", data=df_archiv)
-        st.cache_data.clear()
-        return True, "Archiv gespeichert"
-    except Exception as e:
-        return False, str(e)
-
-def archive_students(student_ids: list, reason: str = ""):
-    """Verschiebt ausgewählte Schüler aus Stammdaten ins Archiv."""
-    try:
-        # Progressanzeige (damit beim Speichern keine Unsicherheit entsteht)
-        prog_placeholder = st.empty()
-        prog = None
-        try:
-            prog = prog_placeholder.progress(0, text="Archivieren: starte …")
-        except Exception:
-            prog = None
-        def _p(val, txt):
-            try:
-                if prog is not None: prog.progress(val, text=txt)
-            except Exception:
-                pass
-        _p(10, "Archivieren: lade Stammdaten …")
-        ids = [str(x).strip().upper() for x in student_ids if str(x).strip()]
-        if not ids: return False, "Keine Auswahl"
-        df_s = conn.read(worksheet="Stammdaten", ttl=0)
-        _p(25, "Archivieren: Schüler auswählen …")
-        df_s.columns = df_s.columns.str.strip()
-        if "ID" not in df_s.columns: return False, "Stammdaten ohne ID"
-        df_s["ID"] = df_s["ID"].astype(str).str.replace(r"\.0$","",regex=True).str.strip().str.upper()
-        mask = (df_s.get("Rolle", "") == "Schüler") & df_s["ID"].isin(ids)
-        if not mask.any(): return False, "Keine passenden Schüler gefunden"
-        moved = df_s.loc[mask].copy()
-        _p(40, "Archivieren: Archiv laden …")
-        dt = datetime.now().strftime("%Y-%m-%d")
-        moved["Archiv_Datum"] = dt
-        moved["Archiv_Jahr"] = dt  # Datum in Archiv_Jahr
-        moved["Archiv_Grund"] = str(reason)[:200]
-        # Zugang sperren: Code leeren + Passwort randomisieren
-        if "Zugangscode" in moved.columns: moved["Zugangscode"] = ""
-        if "Passwort" in moved.columns: moved["Passwort"] = hash_password(generate_random_code(24))
-        if "Muss_Passwort_Aendern" in moved.columns: moved["Muss_Passwort_Aendern"] = "Ja"
-        df_a = load_archiv_sheet()
-        _p(60, "Archivieren: Daten vorbereiten …")
-        cols_arch = ["Rolle","Name","Klasse","ID","Email","Zugangscode","Passwort","Muss_Passwort_Aendern","Archiv_Datum","Archiv_Jahr","Archiv_Grund"]
-        for c in cols_arch:
-            if c not in moved.columns: moved[c] = ""
-        moved = moved[cols_arch]
-        # im Archiv: gleicher ID-Eintrag? -> überschreiben (neueste Archivierung gewinnt)
-        if not df_a.empty:
-            df_a["ID"] = df_a["ID"].astype(str).str.replace(r"\.0$","",regex=True).str.strip().str.upper()
-            df_a = df_a[~df_a["ID"].isin(moved["ID"].astype(str).tolist())]
-        df_a2 = pd.concat([df_a, moved], ignore_index=True)
-        # Stammdaten ohne die verschobenen Schüler speichern
-        df_s2 = df_s.loc[~mask].copy()
-        _p(80, "Archivieren: schreibe Stammdaten …")
-        conn.update(worksheet="Stammdaten", data=df_s2)
-        _p(90, "Archivieren: schreibe Archiv …")
-        save_archiv_sheet(df_a2)
-        st.cache_data.clear()
-        _p(100, "Archivieren: fertig ✅")
-        try:
-            prog_placeholder.empty()
-        except Exception:
-            pass
-        return True, f"{int(mask.sum())} Schüler archiviert"
-    except Exception as e:
-        try:
-            if prog_placeholder: prog_placeholder.empty()
-        except Exception:
-            pass
-        return False, str(e)
-
-def delete_students_from_archiv(student_ids: list):
-    """Löscht ausgewählte Schüler endgültig aus dem Archiv."""
-    try:
-        # Progressanzeige
-        prog_placeholder = st.empty()
-        prog = None
-        try:
-            prog = prog_placeholder.progress(0, text="Löschen: starte …")
-        except Exception:
-            prog = None
-        def _p(val, txt):
-            try:
-                if prog is not None: prog.progress(val, text=txt)
-            except Exception:
-                pass
-        _p(15, "Löschen: Archiv laden …")
-        ids = [str(x).strip().upper() for x in student_ids if str(x).strip()]
-        if not ids: return False, "Keine Auswahl"
-        df_a = load_archiv_sheet()
-        _p(40, "Löschen: Auswahl prüfen …")
-        if df_a.empty: return False, "Archiv ist leer"
-        df_a["ID"] = df_a["ID"].astype(str).str.replace(r"\.0$","",regex=True).str.strip().str.upper()
-        mask = (df_a.get("Rolle", "") == "Schüler") & df_a["ID"].isin(ids)
-        if not mask.any(): return False, "Keine passenden Schüler im Archiv"
-        df_a2 = df_a.loc[~mask].copy()
-        _p(80, "Löschen: schreibe Archiv …")
-        save_archiv_sheet(df_a2)
-        st.cache_data.clear()
-        _p(100, "Löschen: fertig ✅")
-        try:
-            prog_placeholder.empty()
-        except Exception:
-            pass
-        return True, f"{int(mask.sum())} Schüler aus Archiv gelöscht"
-    except Exception as e:
-        try:
-            if prog_placeholder: prog_placeholder.empty()
-        except Exception:
-            pass
-        return False, str(e)
 
 def render_student_details_ui(df_stamm, df_buch, allowed_classes=None, key_suffix=""):
     all_classes_in_db = sorted([k for k in df_stamm[df_stamm['Rolle']=='Schüler']['Klasse'].unique() if k and str(k)!="nan"])
@@ -2750,7 +2617,7 @@ elif menu == "Admin" and user_role in ["Admin", "Lehrer"]:
                     "Manuell Buchen",
                     "Bank-Import",
                     "OFFEN",
-                    "🏫 Klassenübersicht",
+                    "Klassenübersicht",
                     "Schüler-Akte",
                     "Umsatzsuche"
                 ],
@@ -2773,8 +2640,8 @@ elif menu == "Admin" and user_role in ["Admin", "Lehrer"]:
 
     st.divider()
     
-    if s_menu == "🏫 Klassenübersicht":
-        st.subheader("🏫 Klassenübersicht")
+    if s_menu == "Klassenübersicht":
+        st.subheader("Klassenübersicht")
         all_s = df_stamm[df_stamm['Rolle']=='Schüler'].copy()
         sald_all = df_buch.groupby('ID')['Betrag'].sum().reset_index()
         master = pd.merge(all_s, sald_all, on='ID', how='left'); master['Betrag'] = master['Betrag'].fillna(0.0)
@@ -3941,7 +3808,7 @@ Admin;Frau Sekretariat;;;;
             m = re.match(r'^([1-9])([A-Za-z])$', c)
             if m:
                 g = int(m.group(1))
-                return 'Archiv' if g >= 4 else 'Aufstieg'
+                return 'Austritt' if g >= 4 else 'Aufstieg'
             return 'Keine'
         
         # Editor-State
@@ -3977,12 +3844,12 @@ Admin;Frau Sekretariat;;;;
         col3.metric('Scheidet aus', c.get('schueler_archiv', 0))
         
         with st.expander('📄 Vorschau: Schüler, die aus den Stammdaten entfernt werden', expanded=False):
-            df_prev_arch = pd.DataFrame(prev.get('archive_list', []))
-            if df_prev_arch.empty:
+            df_prev_exit = pd.DataFrame(prev.get('exit_list', []))
+            if df_prev_exit.empty:
                 st.info('Keine Schüler mit Austritt laut Auswahl.')
             else:
-                st.dataframe(df_prev_arch, use_container_width=True, hide_index=True)
-                csv_prev = df_prev_arch.to_csv(index=False, sep=';', encoding='utf-8-sig').encode('utf-8-sig')
+                st.dataframe(df_prev_exit, use_container_width=True, hide_index=True)
+                csv_prev = df_prev_exit.to_csv(index=False, sep=';', encoding='utf-8-sig').encode('utf-8-sig')
                 st.download_button('📥 Vorschau-CSV herunterladen', data=csv_prev, file_name='vorschau_austritt.csv', mime='text/csv')
         
         # Vorschau der Startüberträge für das neue Schuljahr.
@@ -3992,7 +3859,7 @@ Admin;Frau Sekretariat;;;;
         ][['ID', 'Name', 'Klasse']].copy() if not df_stamm.empty else pd.DataFrame(columns=['ID', 'Name', 'Klasse'])
         _students_preview['ID'] = _students_preview['ID'].astype(str).str.replace(r'\.0$', '', regex=True).str.strip().str.upper()
         _students_preview['KlasseKey'] = _students_preview['Klasse'].astype(str).apply(_sjw_class_key)
-        _exit_keys = {k for k, v in action_map_norm.items() if v in ('Archiv', 'Austritt')}
+        _exit_keys = {k for k, v in action_map_norm.items() if v == 'Austritt'}
         _promote_keys = {k for k, v in action_map_norm.items() if v == 'Aufstieg'}
         _students_preview = _students_preview[~_students_preview['KlasseKey'].isin(_exit_keys)].copy()
 
@@ -4046,6 +3913,20 @@ Admin;Frau Sekretariat;;;;
                 mime='text/csv'
             )
         st.caption('Schüler mit Austritt erscheinen nicht in dieser Liste. Überträge von genau 0,00 EUR erzeugen keine Startbuchung.')
+
+        st.markdown('##### 📄 Aktuelle Schülerunterlagen vor dem Neustart sichern')
+        _sjw_students = df_stamm[
+            df_stamm['Rolle'].astype(str).str.strip().str.lower().isin(['schüler', 'schueler'])
+        ].copy()
+        _sjw_zip, _sjw_count = create_all_student_access_zip(_sjw_students, df_buch, df_klassen)
+        st.download_button(
+            f'📦 Alle {_sjw_count} Schüler mit Zugangsdaten und Kontobewegungen herunterladen',
+            data=_sjw_zip,
+            file_name=f"Schuelerunterlagen_vor_Schuljahreswechsel_{datetime.now().strftime('%Y-%m-%d')}.zip",
+            mime='application/zip',
+            key='sjw_all_students_zip'
+        )
+        st.caption('Dieser Download ist identisch mit dem Gesamtdownload unter Zugangs-Daten und enthält pro Schüler ein PDF mit Zugangsdaten, QR-Codes, Zahlungsdaten und allen Kontobewegungen.')
 
         # Bei Austritt wird der Endsaldo im PDF dokumentiert; ein Archiv-Saldo-Check entfällt.
 
@@ -4270,126 +4151,6 @@ Admin;Frau Sekretariat;;;;
 
 
         st.markdown("---")
-        st.markdown("##### 🗄️ Archiv (Schüler)")
-        st.caption("Ablauf: 1) Klasse wählen → 2) Alle/Keine/Invertieren → 3) Abhaken (3 Spalten) → 4) Begründung → Archivieren.")
-        st.markdown("##### 📂 Archiv-Ordner")
-        df_arch = load_archiv_sheet()
-        arch_s = df_arch[df_arch.get("Rolle", "").astype(str) == "Schüler"].copy() if not df_arch.empty else pd.DataFrame()
-        if arch_s.empty:
-            st.info("Archiv ist leer oder Worksheet 'Archiv' fehlt.")
-        else:
-            arch_s = arch_s.sort_values(["Archiv_Datum","Klasse","Name"], ascending=[False, True, True])
-            show = arch_s[["Name","Klasse","ID","Archiv_Datum","Archiv_Grund"]].copy() if not arch_s.empty else pd.DataFrame()
-            show.insert(0, "Auswahl", False)
-            state_a = "arch_folder_state"
-            if state_a not in st.session_state or len(st.session_state.get(state_a, [])) != len(show):
-                st.session_state[state_a] = show
-            b1, b2, b3, _sp = st.columns([1,1,1,2])
-            with b1:
-                if st.button("✅ Alle auswählen", key="arch_folder_all"):
-                    tmp = st.session_state[state_a].copy(); tmp["Auswahl"] = True; st.session_state[state_a] = tmp; st.rerun()
-            with b2:
-                if st.button("⬜ Keine auswählen", key="arch_folder_none"):
-                    tmp = st.session_state[state_a].copy(); tmp["Auswahl"] = False; st.session_state[state_a] = tmp; st.rerun()
-            with b3:
-                if st.button("🔁 Invertieren", key="arch_folder_inv"):
-                    tmp = st.session_state[state_a].copy(); tmp["Auswahl"] = ~tmp["Auswahl"].astype(bool); st.session_state[state_a] = tmp; st.rerun()
-            df_edit = st.data_editor(st.session_state[state_a], hide_index=True, use_container_width=True,
-                column_config={"Auswahl": st.column_config.CheckboxColumn("Löschen?", default=False), "Name": st.column_config.TextColumn("Name", disabled=True), "Klasse": st.column_config.TextColumn("Klasse", disabled=True), "ID": st.column_config.TextColumn("ID", disabled=True), "Archiv_Datum": st.column_config.TextColumn("Archiv-Datum", disabled=True), "Archiv_Grund": st.column_config.TextColumn("Grund", disabled=True)},
-                key="arch_folder_editor")
-            st.session_state[state_a] = df_edit
-            ids = df_edit[df_edit["Auswahl"] == True]["ID"].astype(str).tolist()
-            st.caption(f"Ausgewählt zum Löschen: {len(ids)}")
-            confirm = st.text_input("Zum Löschen bitte LÖSCHEN eingeben", value="", key="arch_del_confirm")
-            if st.button("🗑️ Aus Archiv löschen", key="arch_del_btn"):
-                if confirm.strip().upper() != "LÖSCHEN":
-                    st.error("Bestätigung fehlt: bitte LÖSCHEN eingeben.")
-                else:
-                    with st.spinner("Löschen läuft… bitte warten"):
-                        ok, msg = delete_students_from_archiv(ids)
-                    (st.success if ok else st.error)(msg)
-                    if ok:
-                        st.balloons()
-                        st.rerun()
-
-        with st.expander("🗄️ Manuell archivieren (Sonderfälle)", expanded=False):
-            # Feedback nach langer Aktion
-            if st.session_state.get("arch_flash_msg"):
-                st.success(st.session_state.get("arch_flash_msg"))
-                if st.session_state.get("arch_flash_balloons", False):
-                    st.balloons()
-                st.session_state["arch_flash_msg"] = ""
-                st.session_state["arch_flash_balloons"] = False
-            df_students = df_stamm[df_stamm["Rolle"] == "Schüler"].copy() if not df_stamm.empty else pd.DataFrame()
-            classes = sorted([c for c in df_students["Klasse"].astype(str).unique() if c and str(c) != "nan"]) if not df_students.empty else []
-            sel_cls = st.selectbox("1) Klasse auswählen", [""] + classes, key="arch_cls_sel")
-            if sel_cls:
-                cand = df_students[df_students["Klasse"] == sel_cls].copy().sort_values("Name")
-                cand["ID"] = cand["ID"].astype(str)
-                state_key = f"arch_pick_state_{sel_cls}"
-                if state_key not in st.session_state:
-                    df_pick = cand[["Name","ID"]].copy()
-                    df_pick.insert(0, "Auswahl", True)
-                    st.session_state[state_key] = df_pick
-                else:
-                    # Sync: entfernte IDs raus, neue rein
-                    base = st.session_state[state_key].copy()
-                    base["ID"] = base["ID"].astype(str)
-                    cur = cand[["Name","ID"]].copy()
-                    cur.insert(0, "Auswahl", True)
-                    base = base[base["ID"].isin(cur["ID"])].copy()
-                    missing = cur[~cur["ID"].isin(base["ID"])].copy()
-                    if not missing.empty: base = pd.concat([base, missing], ignore_index=True)
-                    st.session_state[state_key] = base
-
-                # 2) Alle/Keine/Invertieren
-                b_all, b_none, b_inv, _sp = st.columns([1, 1, 1, 2])
-                with b_all:
-                    if st.button("✅ Alle auswählen", key=f"arch_all_{sel_cls}"):
-                        tmp = st.session_state[state_key].copy(); tmp["Auswahl"] = True; st.session_state[state_key] = tmp; st.rerun()
-                with b_none:
-                    if st.button("⬜ Keine auswählen", key=f"arch_none_{sel_cls}"):
-                        tmp = st.session_state[state_key].copy(); tmp["Auswahl"] = False; st.session_state[state_key] = tmp; st.rerun()
-                with b_inv:
-                    if st.button("🔁 Invertieren", key=f"arch_inv_{sel_cls}"):
-                        tmp = st.session_state[state_key].copy(); tmp["Auswahl"] = ~tmp["Auswahl"].astype(bool); st.session_state[state_key] = tmp; st.rerun()
-
-                # 3) Checkboxen in 3 Spalten
-                df_show = st.session_state[state_key].copy().sort_values("Name")
-                n = len(df_show)
-                n1 = (n + 2) // 3
-                n2 = (n + 1) // 3
-                col_1, col_2, col_3 = st.columns(3)
-                cfg = {"Auswahl": st.column_config.CheckboxColumn("Archivieren?", default=True), "Name": st.column_config.TextColumn("Schüler", disabled=True), "ID": st.column_config.TextColumn("ID", disabled=True)}
-                with col_1:
-                    ed_1 = st.data_editor(df_show.iloc[:n1].copy(), hide_index=True, use_container_width=True, column_config=cfg, key=f"arch_pick_1_{sel_cls}")
-                with col_2:
-                    ed_2 = st.data_editor(df_show.iloc[n1:n1+n2].copy(), hide_index=True, use_container_width=True, column_config=cfg, key=f"arch_pick_2_{sel_cls}")
-                with col_3:
-                    ed_3 = st.data_editor(df_show.iloc[n1+n2:].copy(), hide_index=True, use_container_width=True, column_config=cfg, key=f"arch_pick_3_{sel_cls}")
-                df_merged = pd.concat([ed_1, ed_2, ed_3], ignore_index=True)
-                base = st.session_state[state_key].copy()
-                base["ID"] = base["ID"].astype(str)
-                df_merged["ID"] = df_merged["ID"].astype(str)
-                sel_map = df_merged.set_index("ID")["Auswahl"]
-                base["Auswahl"] = base["ID"].map(sel_map).fillna(base["Auswahl"]).astype(bool)
-                st.session_state[state_key] = base
-
-                # 4) Begründung
-                reason = st.text_input("4) Begründung", value="", key=f"arch_reason_{sel_cls}")
-                ids = st.session_state[state_key][st.session_state[state_key]["Auswahl"] == True]["ID"].astype(str).tolist()
-                st.caption(f"Ausgewählt: {len(ids)} Schüler")
-                if st.button("📦 Archivieren", type="primary", key=f"arch_go_{sel_cls}"):
-                    with st.spinner("Archivieren läuft… bitte warten"):
-                        ok, msg = archive_students(ids, reason=reason)
-                    (st.success if ok else st.error)(msg)
-                    if ok:
-                        st.session_state["arch_flash_msg"] = msg
-                        st.session_state["arch_flash_balloons"] = True
-                        st.rerun()
-            else:
-                st.info("Bitte eine Klasse auswählen.")
-
         st.markdown("---"); st.markdown("###### 📜 Buchungs-Logbuch")
         if not log_df.empty:
             display_df = filtered_df if 'filtered_df' in locals() else log_df
