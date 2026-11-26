@@ -13,6 +13,7 @@ import hashlib
 import os
 import string
 import tempfile
+import zipfile
 import segno
 import unicodedata
 from fpdf import FPDF
@@ -580,6 +581,107 @@ class PDF(FPDF):
     def footer(self):
         self.set_y(-15); self.set_font('Arial', 'I', 8); self.cell(0, 10, f'Seite {self.page_no()}', 0, 0, 'C')
 
+def create_student_access_pdf(student, balance=0.0, iban="", bic="", recipient=""):
+    """Erstellt ein sofort weitergebbares Datenblatt mit aktuellen Schüler- und Zugangsdaten."""
+    name = str(student.get("Name", "")).strip()
+    klasse = str(student.get("Klasse", "")).strip()
+    student_id = str(student.get("ID", "")).strip()
+    access_code = str(student.get("Zugangscode", "")).strip()
+    email = str(student.get("Email", "")).strip()
+    app_link = f"{APP_URL}/?code={access_code}" if access_code else APP_URL
+
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_page()
+    pdf.set_font("Arial", "B", 18)
+    pdf.cell(0, 12, "Klassenkonto - Zugangsdaten", 0, 1, "C")
+    pdf.set_font("Arial", "", 10)
+    pdf.cell(0, 7, f"Stand: {datetime.now().strftime('%Y.%m.%d %H:%M')}", 0, 1, "C")
+    pdf.ln(5)
+
+    def row(label, value):
+        safe = str(value).encode("latin-1", "replace").decode("latin-1")
+        pdf.set_font("Arial", "B", 11)
+        pdf.cell(48, 9, label, 1)
+        pdf.set_font("Arial", "", 11)
+        pdf.cell(0, 9, safe, 1, 1)
+
+    row("Name", name)
+    row("Klasse", klasse)
+    row("Schueler-ID", student_id)
+    if email and email.lower() not in ("nan", "none"):
+        row("E-Mail", email)
+    row("Zugangscode", access_code or "Kein Zugangscode vorhanden")
+    row("Kontostand", f"{float(balance):.2f} EUR")
+    if iban and str(iban).lower() not in ("nan", "none"):
+        row("IBAN", iban)
+    if bic and str(bic).lower() not in ("nan", "none"):
+        row("BIC", bic)
+    if recipient and str(recipient).lower() not in ("nan", "none"):
+        row("Empfaenger", recipient)
+    row("Verwendungszweck", f"{student_id} {name}")
+
+    pdf.ln(6)
+    pdf.set_font("Arial", "B", 12)
+    pdf.cell(0, 8, "Direkter Zugang", 0, 1)
+    pdf.set_font("Arial", "", 9)
+    link_print = app_link.encode("latin-1", "replace").decode("latin-1")
+    pdf.multi_cell(0, 5, link_print)
+
+    qr = segno.make(app_link, error="M")
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
+        qr.save(tmp, kind="png", scale=7)
+        qr_path = tmp.name
+    try:
+        pdf.image(qr_path, x=72, y=pdf.get_y() + 4, w=65, h=65)
+        pdf.set_y(pdf.get_y() + 73)
+    finally:
+        try:
+            os.remove(qr_path)
+        except Exception:
+            pass
+
+    pdf.set_font("Arial", "", 9)
+    pdf.multi_cell(0, 5, "QR-Code mit dem Smartphone scannen. Der Zugangscode wird im Link bereits eingetragen.")
+    pdf.ln(3)
+    pdf.set_font("Arial", "B", 9)
+    pdf.multi_cell(0, 5, "Vertraulich: Dieses Datenblatt enthaelt persoenliche Zugangsdaten. Nur an die berechtigte Familie weitergeben.")
+    return pdf.output(dest="S").encode("latin-1")
+
+
+def create_all_student_access_zip(students, bookings, classes):
+    """Erstellt pro Schüler ein separates PDF und bündelt alle Dateien als ZIP."""
+    out = io.BytesIO()
+    booking_data = bookings.copy() if bookings is not None else pd.DataFrame()
+    if not booking_data.empty:
+        booking_data["ID"] = booking_data["ID"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip().str.upper()
+        booking_data["Betrag"] = pd.to_numeric(booking_data["Betrag"], errors="coerce").fillna(0.0)
+        balances = booking_data.groupby("ID")["Betrag"].sum().to_dict()
+    else:
+        balances = {}
+    class_data = classes.copy() if classes is not None else pd.DataFrame()
+    class_lookup = {}
+    if not class_data.empty and "Klasse" in class_data.columns:
+        class_lookup = {str(r.get("Klasse", "")).strip(): r for _, r in class_data.iterrows()}
+
+    count = 0
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for _, student in students.sort_values(["Klasse", "Name"]).iterrows():
+            sid = str(student.get("ID", "")).replace(".0", "").strip().upper()
+            info = class_lookup.get(str(student.get("Klasse", "")).strip(), {})
+            pdf_bytes = create_student_access_pdf(
+                student, balances.get(sid, 0.0),
+                info.get("IBAN", "") if hasattr(info, "get") else "",
+                info.get("BIC", "") if hasattr(info, "get") else "",
+                info.get("Empfaenger", "") if hasattr(info, "get") else "",
+            )
+            safe_name = re.sub(r"[^A-Za-z0-9ÄÖÜäöüß_-]+", "_", str(student.get("Name", ""))).strip("_") or sid
+            safe_class = re.sub(r"[^A-Za-z0-9_-]+", "_", str(student.get("Klasse", ""))).strip("_")
+            archive.writestr(f"{safe_class}/{safe_name}_{sid}_Zugangsdaten.pdf", pdf_bytes)
+            count += 1
+    return out.getvalue(), count
+
+
 def create_pdf_report(student_name, klasse, transactions, iban=None, bic=None, empf=None, id_val=None):
     pdf = PDF(); pdf.add_page(); pdf.set_font("Arial", size=12)
     pdf.cell(0, 10, f"Kontoauszug für: {student_name} ({klasse})", 0, 1)
@@ -1014,275 +1116,136 @@ def preview_schuljahreswechsel(df_stamm: pd.DataFrame, df_klassen: pd.DataFrame,
         'archive_list': archive_list,
     }
 def perform_jahreswechsel(df_buch, df_stamm, action_map: dict, max_grade: int = 4):
-    """Schuljahreswechsel mit Klassen-Auswahl.
+    """Startet ein neues Schuljahr ohne Archiv.
 
-    action_map: dict {"1a": "Aufstieg"|"Archiv"|"Keine"}
-
-    Regeln:
-      - Archivieren (Schüler) ist nur erlaubt, wenn Kontostand (Summe Buchungen) == 0.00
-      - Klassenblatt: IBAN/BIC/Nachricht bleiben erhalten
-          * Aufstieg: Klasse wird hochgestuft
-          * Archiv: Klasse wird zu <Klasse>_alt umbenannt (nicht gelöscht)
-
-    Rückgabe: (success: bool, info: dict|str)
+    Vor dem Zurücksetzen wird für jeden Schüler ein vollständiger Kontoauszug
+    als PDF erzeugt. Alle PDFs werden als ZIP zurückgegeben. Schüler aus Klassen
+    mit Aktion "Austritt" werden aus den Stammdaten entfernt. Aktive Schüler
+    starten im neuen Schuljahr ausschließlich mit ihrem Saldo als "Übertrag Vorjahr".
     """
     try:
-        ph = st.empty()
-        prog = None
-        try:
-            prog = ph.progress(0, text="Schuljahreswechsel: starte …")
-        except Exception:
-            prog = None
+        def norm_class(value):
+            value = str(value).strip().replace(" ", "")
+            return "" if value.lower() == "nan" else value
 
-        def _p(v, t):
-            try:
-                if prog is not None:
-                    prog.progress(v, text=t)
-            except Exception:
-                pass
+        def class_key(value):
+            return norm_class(value).upper()
 
-        def _norm_class(s: str) -> str:
-            return str(s).strip().replace(" ", "").replace("nan", "")
+        class_rx = re.compile(r'^(?P<grade>[1-9][0-9]?)(?P<suffix>[A-Za-z].*)$')
+        def promote_label(value):
+            value = norm_class(value)
+            match = class_rx.match(value)
+            if not match:
+                return value
+            return f"{int(match.group('grade')) + 1}{match.group('suffix')}"
 
-        pat_num = re.compile(rf'^[1-{max_grade}][A-Za-z]$')
-        cls_rx = re.compile(r'^(?P<grade>[1-9][0-9]?)(?P<suf>[A-Za-z].*)$')
-        def _class_key(s: str) -> str:
-            return _norm_class(s).upper()
+        actions = {class_key(k): str(v).strip() for k, v in (action_map or {}).items()}
+        # Abwärtskompatibilität: alte Auswahl "Archiv" wird als "Austritt" behandelt.
+        exit_classes = {k for k, v in actions.items() if v in ("Austritt", "Archiv")}
+        promote_classes = {k for k, v in actions.items() if v == "Aufstieg"}
 
-        action_map_norm = {_class_key(k): str(v) for k, v in (action_map or {}).items()}
-
-        def _is_pts(c: str) -> bool:
-            return _class_key(c).startswith('PTS')
-
-        def _promote_label(c: str) -> str:
-            cc = _norm_class(c)
-            m = cls_rx.match(cc)
-            if not m:
-                return cc
-            g = int(m.group('grade'))
-            suf = m.group('suf')
-            return f"{g+1}{suf}"
-
-        def _action_for(cls: str) -> str:
-            cc = _norm_class(cls)
-            return str(action_map_norm.get(_class_key(cc), 'Keine') or 'Keine')
-
-        def promote_teacher_field(val: str) -> str:
-            raw = str(val or "").strip()
-            if not raw or raw.lower() == 'nan':
-                return ""
-            parts = [p.strip() for p in re.split(r'[,;]+', raw) if p.strip()]
-            out = []
-            for p in parts:
-                c = _norm_class(p)
-                if not c:
-                    continue
-                act = _action_for(c)
-                if act == 'Archiv':
-                    continue
-                if act == 'Aufstieg':
-                    out.append(_promote_label(c))
-                else:
-                    out.append(c)
-            # unique
-            seen=set(); uniq=[]
-            for x in out:
-                k=x.lower()
-                if k not in seen:
-                    seen.add(k); uniq.append(x)
-            return ",".join(uniq)
-
-        _p(10, "Schuljahreswechsel: lade Stammdaten/Klassen/Archiv …")
         df_s = conn.read(worksheet="Stammdaten", ttl=0)
         df_s.columns = df_s.columns.str.strip()
-        for c in ["Rolle","Name","Klasse","ID","Email","Zugangscode","Passwort","Muss_Passwort_Aendern"]:
-            if c not in df_s.columns:
-                df_s[c] = ""
+        for column in ["Rolle", "Name", "Klasse", "ID"]:
+            if column not in df_s.columns:
+                df_s[column] = ""
         df_s["ID"] = df_s["ID"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip().str.upper()
-        df_s["Klasse"] = df_s["Klasse"].astype(str).replace("nan", "").apply(_norm_class)
+        df_s["Klasse"] = df_s["Klasse"].apply(norm_class)
 
         try:
             df_k = conn.read(worksheet="Klassen", ttl=0)
             df_k.columns = df_k.columns.str.strip()
         except Exception:
             df_k = pd.DataFrame(columns=["Klasse", "IBAN", "BIC", "Empfaenger", "Nachricht"])
-        for c in ["Klasse", "IBAN", "BIC", "Empfaenger", "Nachricht"]:
-            if c not in df_k.columns:
-                df_k[c] = ""
-        df_k["Klasse"] = df_k["Klasse"].astype(str).replace("nan", "").apply(_norm_class)
+        if "Klasse" not in df_k.columns:
+            df_k["Klasse"] = ""
+        df_k["Klasse"] = df_k["Klasse"].apply(norm_class)
 
-        # Sicherheits-Check (gültige Klassenformate)
-        prev = preview_schuljahreswechsel(df_s, df_k, action_map=action_map, max_grade=max_grade)
-        if not prev.get('ok', True):
-            return False, {'msg': 'Ungültiges Klassenformat gefunden. Bitte korrigieren.', 'preview': prev}
+        df_b = df_buch.copy() if df_buch is not None else pd.DataFrame()
+        for column in ["ID", "Datum", "Beschreibung", "Betrag"]:
+            if column not in df_b.columns:
+                df_b[column] = "" if column != "Betrag" else 0.0
+        df_b["ID"] = df_b["ID"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip().str.upper()
+        df_b["Betrag"] = pd.to_numeric(df_b["Betrag"], errors="coerce").fillna(0.0)
 
-        # --- Saldo-Check für Archiv-Klassen (muss 0 sein) ---
-        _p(18, "Schuljahreswechsel: Saldo-Check für Archiv …")
-        df_b = df_buch if df_buch is not None else pd.DataFrame(columns=['ID','Betrag'])
-        if not df_b.empty:
-            df_b2 = df_b.copy()
-            if 'ID' in df_b2.columns:
-                df_b2['ID'] = df_b2['ID'].astype(str).str.replace(r"\.0$","",regex=True).str.strip().str.upper()
-            if 'Betrag' in df_b2.columns:
-                df_b2['Betrag'] = pd.to_numeric(df_b2['Betrag'], errors='coerce').fillna(0.0)
-            salden = df_b2.groupby('ID')['Betrag'].sum()
-        else:
-            salden = pd.Series(dtype=float)
+        # 1. Vollständige Kontoauszüge VOR dem Zurücksetzen erzeugen.
+        pdf_buffer = io.BytesIO()
+        pdf_count = 0
+        with zipfile.ZipFile(pdf_buffer, "w", zipfile.ZIP_DEFLATED) as pdf_zip:
+            students = df_s[df_s["Rolle"].astype(str).str.strip().str.lower().isin(["schüler", "schueler"])].copy()
+            for _, student in students.iterrows():
+                sid = str(student["ID"]).strip().upper()
+                transactions = df_b[df_b["ID"] == sid].copy()
+                if not transactions.empty:
+                    transactions = transactions.sort_values(["Datum", "Zeitstempel"] if "Zeitstempel" in transactions.columns else ["Datum"])
+                pdf_bytes = create_pdf_report(str(student["Name"]), str(student["Klasse"]), transactions, id_val=sid)
+                safe_name = re.sub(r'[^A-Za-z0-9ÄÖÜäöüß_-]+', '_', str(student["Name"])).strip('_') or sid
+                pdf_zip.writestr(f"{safe_name}_{sid}_Kontoauszug.pdf", pdf_bytes)
+                pdf_count += 1
+        pdf_zip_bytes = pdf_buffer.getvalue()
 
-        is_student = df_s["Rolle"].astype(str).str.lower().str.contains("schüler")
-        stud = df_s[is_student].copy()
-        stud['Klasse'] = stud['Klasse'].astype(str).apply(_norm_class)
-        stud['ID'] = stud['ID'].astype(str).str.upper()
-        stud['Saldo'] = stud['ID'].map(salden).fillna(0.0)
+        # 2. Schüler aus Austrittsklassen entfernen, alle anderen Klassen hochstufen.
+        is_student = df_s["Rolle"].astype(str).str.strip().str.lower().isin(["schüler", "schueler"])
+        is_exit = df_s["Klasse"].map(class_key).isin(exit_classes)
+        exited_count = int((is_student & is_exit).sum())
+        df_s2 = df_s.loc[~(is_student & is_exit)].copy()
 
-        archive_class_keys = {k for k, v in action_map_norm.items() if str(v) == 'Archiv'}
-        stud['KlasseKey'] = stud['Klasse'].apply(_class_key)
-        unsettled = stud[stud['KlasseKey'].isin(archive_class_keys) & (stud['Saldo'].abs() > 0.009)][['Name','ID','Klasse','Saldo']]
-        if not unsettled.empty:
-            return False, {
-                'msg': 'Archivieren ist nicht erlaubt, solange Kontostände nicht 0 sind.',
-                'unsettled': unsettled.to_dict(orient='records'),
-            }
+        def update_class_field(row):
+            current = norm_class(row.get("Klasse", ""))
+            if str(row.get("Rolle", "")).strip().lower() in ("schüler", "schueler"):
+                return promote_label(current) if class_key(current) in promote_classes else current
+            values = []
+            for token in str(current).split(','):
+                token = norm_class(token)
+                if not token or class_key(token) in exit_classes:
+                    continue
+                values.append(promote_label(token) if class_key(token) in promote_classes else token)
+            return ",".join(dict.fromkeys(values))
 
-        archiv_log = prev.get('archive_list', [])
-        df_a = load_archiv_sheet()
-        dt = datetime.now().strftime("%Y-%m-%d")
+        df_s2["Klasse"] = df_s2.apply(update_class_field, axis=1)
 
-        # 1) Archivieren: alle Schüler deren Klasse auf Archiv gesetzt ist
-        _p(30, "Schuljahreswechsel: Abschlussklassen archivieren …")
-        idx_to_archive = stud[stud['KlasseKey'].isin(archive_class_keys)].index.tolist()
-        ids_to_archive = stud.loc[idx_to_archive, 'ID'].astype(str).tolist() if idx_to_archive else []
+        # 3. Klassenblatt anpassen. Austrittsklassen werden gelöscht, nicht archiviert.
+        df_k2 = df_k.loc[~df_k["Klasse"].map(class_key).isin(exit_classes)].copy()
+        df_k2["Klasse"] = df_k2["Klasse"].apply(
+            lambda value: promote_label(value) if class_key(value) in promote_classes else value
+        )
+        df_k2 = df_k2.drop_duplicates(subset=["Klasse"], keep="first")
 
-        if ids_to_archive:
-            moved = df_s.loc[idx_to_archive].copy()
-            moved["Archiv_Datum"] = dt
-            moved["Archiv_Jahr"] = dt
-            moved["Archiv_Grund"] = "Schuljahreswechsel (Archiv per Klassen-Auswahl)"
-            if "Zugangscode" in moved.columns: moved["Zugangscode"] = ""
-            if "Passwort" in moved.columns: moved["Passwort"] = hash_password(generate_random_code(24))
-            if "Muss_Passwort_Aendern" in moved.columns: moved["Muss_Passwort_Aendern"] = "Ja"
+        # 4. Nur aktive Schüler erhalten ihren bisherigen Saldo als Startbuchung.
+        active_students = df_s2[df_s2["Rolle"].astype(str).str.strip().str.lower().isin(["schüler", "schueler"])].copy()
+        active_ids = set(active_students["ID"].astype(str).str.strip().str.upper())
+        balances = df_b.groupby("ID", as_index=False)["Betrag"].sum() if not df_b.empty else pd.DataFrame(columns=["ID", "Betrag"])
+        balances = balances[balances["ID"].isin(active_ids) & (balances["Betrag"].abs() > 0.009)]
+        name_map = dict(zip(active_students["ID"], active_students["Name"]))
+        class_map = dict(zip(active_students["ID"], active_students["Klasse"]))
+        now = datetime.now()
+        transfers = []
+        for _, balance in balances.iterrows():
+            sid = str(balance["ID"]).strip().upper()
+            transfers.append({
+                "Datum": now.strftime("%Y-%m-%d"), "Zeitstempel": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "ID": sid, "Name": name_map.get(sid, "Unbekannt"), "Klasse": class_map.get(sid, ""),
+                "Beschreibung": "Übertrag Vorjahr", "Betrag": float(balance["Betrag"]),
+                "Erfasst_Von": "System", "Ueberweisen_An": "", "Status": "Erledigt", "BuchungsHash": ""
+            })
+        columns = ["Datum", "Zeitstempel", "ID", "Name", "Klasse", "Beschreibung", "Betrag", "Erfasst_Von", "Ueberweisen_An", "Status", "BuchungsHash"]
+        df_new_buch = pd.DataFrame(transfers, columns=columns)
 
-            cols_arch = ["Rolle","Name","Klasse","ID","Email","Zugangscode","Passwort","Muss_Passwort_Aendern","Archiv_Datum","Archiv_Jahr","Archiv_Grund"]
-            for c in cols_arch:
-                if c not in moved.columns:
-                    moved[c] = ""
-            moved = moved[cols_arch]
-
-            if not df_a.empty:
-                df_a["ID"] = df_a["ID"].astype(str).str.replace(r"\.0$","",regex=True).str.strip().str.upper()
-                df_a = df_a[~df_a["ID"].isin([x.upper() for x in ids_to_archive])]
-            df_a2 = pd.concat([df_a, moved], ignore_index=True)
-        else:
-            df_a2 = df_a
-
-        # 2) Stammdaten: Archivierte entfernen, Klassen nach action_map behandeln
-        _p(45, "Schuljahreswechsel: Stammdaten aktualisieren …")
-        df_s2 = df_s.drop(index=idx_to_archive).copy() if idx_to_archive else df_s.copy()
-
-        # Schüler: Aufstieg, Archiv wurde entfernt
-        idx_students2 = df_s2[df_s2["Rolle"].astype(str).str.lower().str.contains("schüler")].index
-        for idx in idx_students2:
-            c = _norm_class(df_s2.at[idx, 'Klasse'])
-            act = _action_for(c)
-            if act == 'Aufstieg' and (pat_num.match(c) is not None):
-                df_s2.at[idx, 'Klasse'] = _promote_label(c)
-
-        # Lehrer/Admin: Klassenliste aktualisieren
-        idx_staff = df_s2[df_s2["Rolle"].astype(str).str.lower().str.contains("lehrer|admin")].index
-        for idx in idx_staff:
-            df_s2.at[idx, 'Klasse'] = promote_teacher_field(df_s2.at[idx, 'Klasse'])
-
-        # 3) Klassenblatt: IBAN behalten, Klassen umbenennen
-        _p(55, "Schuljahreswechsel: Klassen-Stammdaten aktualisieren …")
-        new_rows = []
-        for _, row in df_k.iterrows():
-            oldc = _norm_class(row.get('Klasse',''))
-            if not oldc:
-                continue
-            row2 = row.copy()
-            if oldc.lower().endswith('_alt'):
-                new_rows.append(row2)
-                continue
-            act = _action_for(oldc)
-            if act == 'Archiv':
-                row2['Klasse'] = f"{oldc}_alt"
-            elif act == 'Aufstieg' and (cls_rx.match(oldc) is not None):
-                row2['Klasse'] = _promote_label(oldc)
-            else:
-                row2['Klasse'] = oldc
-            new_rows.append(row2)
-
-        df_k2 = pd.DataFrame(new_rows) if new_rows else pd.DataFrame(columns=df_k.columns)
-        if not df_k2.empty:
-            df_k2['Klasse'] = df_k2['Klasse'].astype(str).apply(_norm_class)
-            df_k2 = df_k2.drop_duplicates(subset=['Klasse'], keep='first')
-
-        # 4) Neue Buchungen: nur Saldo-Überträge
-        _p(70, "Schuljahreswechsel: Überträge erstellen …")
-        if df_buch is None or df_buch.empty:
-            salden_df = pd.DataFrame(columns=['ID','Betrag'])
-        else:
-            salden_df = df_buch.groupby('ID')['Betrag'].sum().reset_index()
-            salden_df = salden_df[abs(salden_df['Betrag']) > 0.009]
-
-        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        today = datetime.today().strftime("%Y-%m-%d")
-        name_map = dict(zip(df_s['ID'].astype(str).str.upper(), df_s['Name'].astype(str)))
-        if df_a2 is not None and not df_a2.empty:
-            name_map.update(dict(zip(df_a2['ID'].astype(str).str.upper(), df_a2['Name'].astype(str))))
-        class_map = dict(zip(
-            df_s2['ID'].astype(str).str.strip().str.upper(),
-            df_s2['Klasse'].astype(str)
-        ))
-
-        new_entries = []
-        for _, row in salden_df.iterrows():
-            sv = str(row['ID']).strip().upper()
-            if sv and sv != 'NAN':
-                new_entries.append({
-                    'Datum': today,
-                    'Zeitstempel': now_ts,
-                    'ID': sv,
-                    'Name': name_map.get(sv, 'Unbekannt'),
-                    'Klasse': class_map.get(sv, ''),
-                    'Beschreibung': 'Übertrag Vorjahr',
-                    'Betrag': float(row['Betrag']),
-                    'Erfasst_Von': 'System',
-                    'Status': 'Erledigt',
-                })
-        df_new_buch = pd.DataFrame(new_entries) if new_entries else pd.DataFrame(columns=["Datum","Zeitstempel","ID","Name","Beschreibung","Betrag","Erfasst_Von","Status"])
-
-        # 5) Schreiben
-        _p(85, "Schuljahreswechsel: speichere Änderungen …")
-        try:
-            conn.client.open_by_key(conn.spreadsheet).worksheet('Buchungen').clear()
-        except Exception:
-            pass
-        conn.update(worksheet='Buchungen', data=df_new_buch)
-        conn.update(worksheet='Stammdaten', data=df_s2)
-        conn.update(worksheet='Klassen', data=df_k2)
-        save_archiv_sheet(df_a2)
-
+        # Erst PDFs erzeugen, dann die drei aktiven Tabellen ersetzen.
+        conn.update(worksheet="Buchungen", data=df_new_buch)
+        conn.update(worksheet="Stammdaten", data=df_s2)
+        conn.update(worksheet="Klassen", data=df_k2)
         st.cache_data.clear()
-        _p(100, "Schuljahreswechsel: fertig ✅")
-        try:
-            ph.empty()
-        except Exception:
-            pass
 
         return True, {
-            'uebertraege': int(len(df_new_buch)),
-            'archiviert': int(len(ids_to_archive)),
-            'stamm_gesamt': int(len(df_s2)),
-            'archiv_log': archiv_log,
+            "uebertraege": int(len(df_new_buch)), "ausgetreten": exited_count,
+            "stamm_gesamt": int(len(df_s2)), "pdf_anzahl": pdf_count,
+            "pdf_zip": pdf_zip_bytes,
+            "pdf_zip_name": f"Kontoauszuege_{now.strftime('%Y-%m-%d')}.zip",
         }
+    except Exception as exc:
+        return False, str(exc)
 
-    except Exception as e:
-        try:
-            ph.empty()
-        except Exception:
-            pass
-        return False, str(e)
 def load_archiv_sheet():
     """Lädt Worksheet 'Archiv'. Falls nicht vorhanden -> leeres DataFrame."""
     cols = ["Rolle","Name","Klasse","ID","Email","Zugangscode","Passwort","Muss_Passwort_Aendern","Archiv_Datum","Archiv_Jahr","Archiv_Grund"]
@@ -3604,6 +3567,46 @@ Admin;Frau Sekretariat;;;;
                     + df_export['Name'].astype(str)
                 )
                 
+                st.markdown("### 👤 Sofort weitergebbares Schüler-Datenblatt")
+                _student_options = df_export.sort_values('Name').copy()
+                _student_options['_label'] = _student_options['Name'].astype(str) + " (" + _student_options['ID'].astype(str) + ")"
+                _selected_label = st.selectbox("Schüler auswählen:", _student_options['_label'].tolist(), key="access_pdf_student")
+                _selected = _student_options[_student_options['_label'] == _selected_label].iloc[0]
+                _sid = str(_selected['ID']).replace('.0', '').strip().upper()
+                if not df_buch.empty and {'ID', 'Betrag'}.issubset(df_buch.columns):
+                    _b = df_buch.copy()
+                    _b['ID'] = _b['ID'].astype(str).str.replace(r'\.0$', '', regex=True).str.strip().str.upper()
+                    _balance = pd.to_numeric(_b.loc[_b['ID'] == _sid, 'Betrag'], errors='coerce').fillna(0.0).sum()
+                else:
+                    _balance = 0.0
+                _single_pdf = create_student_access_pdf(
+                    _selected,
+                    _balance,
+                    _selected.get('IBAN', ''),
+                    _selected.get('BIC', ''),
+                    _selected.get('Empfaenger', '')
+                )
+                _safe_student_name = re.sub(r'[^A-Za-z0-9ÄÖÜäöüß_-]+', '_', str(_selected['Name'])).strip('_')
+                st.download_button(
+                    "📄 Datenblatt dieses Schülers herunterladen",
+                    data=_single_pdf,
+                    file_name=f"{_safe_student_name}_{_sid}_Zugangsdaten.pdf",
+                    mime="application/pdf",
+                    type="primary"
+                )
+
+                _all_students = df_stamm[
+                    df_stamm['Rolle'].astype(str).str.strip().str.lower().isin(['schüler', 'schueler'])
+                ].copy()
+                _all_zip, _all_count = create_all_student_access_zip(_all_students, df_buch, df_klassen)
+                st.download_button(
+                    f"📦 Alle {_all_count} Schüler-Datenblätter als ZIP herunterladen",
+                    data=_all_zip,
+                    file_name=f"Schueler_Zugangsdaten_{datetime.now().strftime('%Y-%m-%d')}.zip",
+                    mime="application/zip"
+                )
+                st.caption("Jedes PDF enthält Name, Klasse, Schüler-ID, aktuellen Kontostand, Zugangscode, Direktlink, QR-Code sowie vorhandene Zahlungsdaten. Passwörter können nicht ausgegeben werden, weil sie nur als Hash gespeichert sind.")
+
                 col_d1, col_d2 = st.columns(2)
                 
                 # A) CSV Download (Text & Link)
@@ -3809,18 +3812,8 @@ Admin;Frau Sekretariat;;;;
                 st.warning("Keine Schüler in dieser Klasse gefunden.")
     elif s_menu == "Schuljahreswechsel":
         st.subheader("⚠️ Schuljahreswechsel (Klassen-Auswahl)")
-        st.error("ACHTUNG: Buchungen werden zurückgesetzt (nur Überträge bleiben), Klassen werden je Auswahl hochgestuft oder archiviert. Archivieren nur bei Saldo 0. IBANs im Klassenblatt bleiben erhalten.")
+        st.error("ACHTUNG: Buchungen werden zurückgesetzt (nur Überträge bleiben), Klassen werden je Auswahl hochgestuft oder als Austritt entfernt. Vorher wird für jeden Schüler ein vollständiger PDF-Kontoauszug erstellt. IBANs im Klassenblatt bleiben erhalten.")
         
-        # Persistentes Archiv-Log (bleibt sichtbar)
-        if 'sjw_archiv_log_csv' not in st.session_state: st.session_state['sjw_archiv_log_csv'] = b''
-        if 'sjw_archiv_log_name' not in st.session_state: st.session_state['sjw_archiv_log_name'] = ''
-        if st.session_state.get('sjw_archiv_log_csv'):
-            st.success('✅ Archiv-Log ist verfügbar (vom letzten Durchlauf).')
-            st.download_button('📥 Archiv-Log herunterladen (CSV)', data=st.session_state['sjw_archiv_log_csv'], file_name=st.session_state.get('sjw_archiv_log_name','archiv_log.csv'), mime='text/csv')
-            if st.button('🧹 Archiv-Log ausblenden', key='sjw_clear_log'):
-                st.session_state['sjw_archiv_log_csv'] = b''
-                st.session_state['sjw_archiv_log_name'] = ''
-                st.rerun()
         st.markdown('---')
         
         # Klassenliste erzeugen (aktiv, ohne *_alt)
@@ -3833,7 +3826,7 @@ Admin;Frau Sekretariat;;;;
             c = str(cls).strip().replace(' ', '')
             if not c: return 'Keine'
             u = c.upper()
-            if u.startswith('PTS'): return 'Archiv'
+            if u.startswith('PTS'): return 'Austritt'
             m = re.match(r'^([1-9])([A-Za-z])$', c)
             if m:
                 g = int(m.group(1))
@@ -3851,7 +3844,7 @@ Admin;Frau Sekretariat;;;;
             hide_index=True,
             use_container_width=True,
             column_config={
-                'Aktion': st.column_config.SelectboxColumn('Aktion', options=['Aufstieg','Archiv','Keine'], required=True),
+                'Aktion': st.column_config.SelectboxColumn('Aktion', options=['Aufstieg','Austritt','Keine'], required=True),
             },
             key='sjw_actions_editor'
         )
@@ -3870,38 +3863,81 @@ Admin;Frau Sekretariat;;;;
         col1, col2, col3 = st.columns(3)
         col1.metric('Schüler gesamt', c.get('schueler_total', 0))
         col2.metric('Wird hochgestuft', c.get('schueler_promote', 0))
-        col3.metric('Wird archiviert', c.get('schueler_archiv', 0))
+        col3.metric('Scheidet aus', c.get('schueler_archiv', 0))
         
-        with st.expander('📄 Vorschau: Schüler, die archiviert würden', expanded=False):
+        with st.expander('📄 Vorschau: Schüler, die aus den Stammdaten entfernt werden', expanded=False):
             df_prev_arch = pd.DataFrame(prev.get('archive_list', []))
             if df_prev_arch.empty:
-                st.info('Keine Schüler für Archivierung laut Auswahl.')
+                st.info('Keine Schüler mit Austritt laut Auswahl.')
             else:
                 st.dataframe(df_prev_arch, use_container_width=True, hide_index=True)
                 csv_prev = df_prev_arch.to_csv(index=False, sep=';', encoding='utf-8-sig').encode('utf-8-sig')
-                st.download_button('📥 Vorschau-CSV herunterladen', data=csv_prev, file_name='vorschau_archiv.csv', mime='text/csv')
+                st.download_button('📥 Vorschau-CSV herunterladen', data=csv_prev, file_name='vorschau_austritt.csv', mime='text/csv')
         
-        # Saldo-Check: Archiv nur wenn Saldo==0
-        archive_class_keys = {k for k, v in action_map_norm.items() if v == 'Archiv'}
-        if not df_buch.empty:
-            salden = df_buch.groupby('ID')['Betrag'].sum()
+        # Vorschau der Startüberträge für das neue Schuljahr.
+        # Nur aktive Schüler (Aufstieg/Keine) werden berücksichtigt; Austritte werden ausgeschlossen.
+        _students_preview = df_stamm[
+            df_stamm['Rolle'].astype(str).str.strip().str.lower().isin(['schüler', 'schueler'])
+        ][['ID', 'Name', 'Klasse']].copy() if not df_stamm.empty else pd.DataFrame(columns=['ID', 'Name', 'Klasse'])
+        _students_preview['ID'] = _students_preview['ID'].astype(str).str.replace(r'\.0$', '', regex=True).str.strip().str.upper()
+        _students_preview['KlasseKey'] = _students_preview['Klasse'].astype(str).apply(_sjw_class_key)
+        _exit_keys = {k for k, v in action_map_norm.items() if v in ('Archiv', 'Austritt')}
+        _promote_keys = {k for k, v in action_map_norm.items() if v == 'Aufstieg'}
+        _students_preview = _students_preview[~_students_preview['KlasseKey'].isin(_exit_keys)].copy()
+
+        def _preview_next_class(value):
+            current = str(value).strip().replace(' ', '')
+            if _sjw_class_key(current) not in _promote_keys:
+                return current
+            match = re.match(r'^(?P<grade>[1-9][0-9]?)(?P<suffix>[A-Za-z].*)$', current)
+            return f"{int(match.group('grade')) + 1}{match.group('suffix')}" if match else current
+
+        _students_preview['Neue Klasse'] = _students_preview['Klasse'].apply(_preview_next_class)
+        if not df_buch.empty and {'ID', 'Betrag'}.issubset(df_buch.columns):
+            _booking_preview = df_buch[['ID', 'Betrag']].copy()
+            _booking_preview['ID'] = _booking_preview['ID'].astype(str).str.replace(r'\.0$', '', regex=True).str.strip().str.upper()
+            _booking_preview['Betrag'] = pd.to_numeric(_booking_preview['Betrag'], errors='coerce').fillna(0.0)
+            _balances_preview = _booking_preview.groupby('ID', as_index=False)['Betrag'].sum()
         else:
-            salden = pd.Series(dtype=float)
-        stud = df_stamm[df_stamm['Rolle']=='Schüler'][['Name','ID','Klasse']].copy() if not df_stamm.empty else pd.DataFrame(columns=['Name','ID','Klasse'])
-        if not stud.empty:
-            stud['ID'] = stud['ID'].astype(str).str.replace(r'\.0$','',regex=True).str.strip().str.upper()
-            stud['KlasseKey'] = stud['Klasse'].astype(str).apply(_sjw_class_key)
-            stud['Saldo'] = stud['ID'].map(salden).fillna(0.0)
-            unsettled = stud[stud['KlasseKey'].isin(archive_class_keys) & (stud['Saldo'].abs() > 0.009)][['Name','ID','Klasse','Saldo']]
+            _balances_preview = pd.DataFrame(columns=['ID', 'Betrag'])
+        _transfer_preview = _students_preview.merge(_balances_preview, on='ID', how='left')
+        _transfer_preview['Betrag'] = _transfer_preview['Betrag'].fillna(0.0).round(2)
+        _transfer_preview = _transfer_preview[_transfer_preview['Betrag'].abs() > 0.009]
+        _transfer_preview = _transfer_preview.rename(columns={
+            'Klasse': 'Bisherige Klasse', 'Betrag': 'Übertrag'
+        })[['ID', 'Name', 'Bisherige Klasse', 'Neue Klasse', 'Übertrag']]
+        _transfer_preview = _transfer_preview.sort_values(['Neue Klasse', 'Name'])
+
+        st.markdown('##### 💶 Vorschau der Überträge ins neue Schuljahr')
+        if _transfer_preview.empty:
+            st.info('Es gibt keine Überträge ungleich 0,00 EUR. Das neue Schuljahr startet ohne Startbuchungen.')
         else:
-            unsettled = pd.DataFrame(columns=['Name','ID','Klasse','Saldo'])
-        
-        if not unsettled.empty:
-            st.error('❌ Archivieren ist gesperrt: Es gibt Schüler in Archiv-Klassen mit Kontostand ≠ 0.')
-            st.dataframe(unsettled, use_container_width=True, hide_index=True)
-            csv_un = unsettled.to_csv(index=False, sep=';', encoding='utf-8-sig').encode('utf-8-sig')
-            st.download_button('📥 Liste offener Kontostände (CSV)', data=csv_un, file_name='offene_kontostaende.csv', mime='text/csv')
-        
+            _sum_transfer = float(_transfer_preview['Übertrag'].sum())
+            _positive = int((_transfer_preview['Übertrag'] > 0).sum())
+            _negative = int((_transfer_preview['Übertrag'] < 0).sum())
+            _m1, _m2, _m3 = st.columns(3)
+            _m1.metric('Überträge', len(_transfer_preview))
+            _m2.metric('Guthaben / Fehlbeträge', f'{_positive} / {_negative}')
+            _m3.metric('Summe', f'{_sum_transfer:,.2f} EUR'.replace(',', 'X').replace('.', ',').replace('X', '.'))
+            st.dataframe(
+                _transfer_preview,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    'Übertrag': st.column_config.NumberColumn('Übertrag', format='%.2f EUR')
+                }
+            )
+            _transfer_csv = _transfer_preview.to_csv(index=False, sep=';', decimal=',', encoding='utf-8-sig').encode('utf-8-sig')
+            st.download_button(
+                '📥 Übertragsvorschau als CSV herunterladen',
+                data=_transfer_csv,
+                file_name=f"uebertragsvorschau_{datetime.now().strftime('%Y-%m-%d')}.csv",
+                mime='text/csv'
+            )
+        st.caption('Schüler mit Austritt erscheinen nicht in dieser Liste. Überträge von genau 0,00 EUR erzeugen keine Startbuchung.')
+
+        # Bei Austritt wird der Endsaldo im PDF dokumentiert; ein Archiv-Saldo-Check entfällt.
+
         if not prev.get('ok', True):
             st.error('❌ Sicherheits-Check fehlgeschlagen: ungültige Klassenformate vorhanden.')
             with st.expander('Details: Ungültige Einträge', expanded=True):
@@ -3916,21 +3952,22 @@ Admin;Frau Sekretariat;;;;
                     st.dataframe(pd.DataFrame(prev.get('invalid_klassen')), use_container_width=True, hide_index=True)
         
         confirm = st.text_input("Zum Bestätigen 'NEUSTART' eingeben:")
-        run_disabled = (not prev.get('ok', True)) or (not unsettled.empty)
+        run_disabled = (not prev.get('ok', True))
         if st.button('Durchführen', type='primary', disabled=run_disabled):
             if confirm == 'NEUSTART':
                 with st.spinner('Schuljahreswechsel läuft… bitte warten'):
                     success, info = perform_jahreswechsel(df_buch, df_stamm, action_map, max_grade=4)
                 if success:
-                    st.success(f"Erfolgreich! {info.get('uebertraege',0)} Überträge. {info.get('archiviert',0)} Schüler archiviert.")
-                    st.info(f"Stammdaten neu: {info.get('stamm_gesamt',0)} Einträge")
-                    df_log = pd.DataFrame(info.get('archiv_log', []))
-                    if not df_log.empty:
-                        csv_bytes = df_log.to_csv(index=False, sep=';', encoding='utf-8-sig').encode('utf-8-sig')
-                        st.session_state['sjw_archiv_log_csv'] = csv_bytes
-                        st.session_state['sjw_archiv_log_name'] = f"archiv_log_{datetime.now().strftime('%Y-%m-%d')}.csv"
-                        st.balloons()
-                        st.info('Archiv-Log gespeichert – Download oben verfügbar.')
+                    st.success(f"Erfolgreich! {info.get('uebertraege',0)} Überträge, {info.get('ausgetreten',0)} Austritte.")
+                    st.info(f"{info.get('pdf_anzahl',0)} Kontoauszüge wurden erstellt. Bitte ZIP jetzt herunterladen und sicher ablegen.")
+                    st.download_button(
+                        "📥 Alle Kontoauszüge als ZIP herunterladen",
+                        data=info.get("pdf_zip", b""),
+                        file_name=info.get("pdf_zip_name", "Kontoauszuege.zip"),
+                        mime="application/zip",
+                        type="primary"
+                    )
+                    st.balloons()
                 else:
                     # Fehlerdetails (Saldo-Block oder Preview)
                     if isinstance(info, dict) and info.get('unsettled'):
