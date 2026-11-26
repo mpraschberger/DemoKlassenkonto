@@ -683,7 +683,7 @@ def load_klassenblatt():
 @st.cache_data(ttl=120)
 def load_buchungen():
     """Lädt Buchungen – das ist der langsamste Teil und wird deshalb lazy geladen."""
-    cols_buch = ["Datum", "Zeitstempel", "ID", "Name", "Beschreibung", "Betrag", "Erfasst_Von", "Ueberweisen_An", "Status"]
+    cols_buch = ["Datum", "Zeitstempel", "ID", "Name", "Klasse", "Beschreibung", "Betrag", "Erfasst_Von", "Ueberweisen_An", "Status", "BuchungsHash"]
     for attempt in range(3):
         try:
             df_buch = conn.read(worksheet="Buchungen")
@@ -1230,6 +1230,10 @@ def perform_jahreswechsel(df_buch, df_stamm, action_map: dict, max_grade: int = 
         name_map = dict(zip(df_s['ID'].astype(str).str.upper(), df_s['Name'].astype(str)))
         if df_a2 is not None and not df_a2.empty:
             name_map.update(dict(zip(df_a2['ID'].astype(str).str.upper(), df_a2['Name'].astype(str))))
+        class_map = dict(zip(
+            df_s2['ID'].astype(str).str.strip().str.upper(),
+            df_s2['Klasse'].astype(str)
+        ))
 
         new_entries = []
         for _, row in salden_df.iterrows():
@@ -2780,7 +2784,7 @@ elif menu == "Admin" and user_role in ["Admin", "Lehrer"]:
                 c3, c4 = st.columns(2)
                 name_neu = c3.text_input("Nachname Vorname")
                 email_neu = c4.text_input("E-Mail (Optional / für Lehrer wichtig)")
-                pw_input = st.text_input("Initial-Passwort setzen", value="Start123!", help="Das Passwort, mit dem sich der User zum ersten Mal einloggen muss.")
+                pw_input = st.text_input("Initial-Passwort setzen", value="Start2026!Konto", help="Das Passwort, mit dem sich der User zum ersten Mal einloggen muss.")
 
                 if st.form_submit_button("Benutzer speichern"):
                     if name_neu:
@@ -2827,7 +2831,7 @@ elif menu == "Admin" and user_role in ["Admin", "Lehrer"]:
         elif mode == "Massen-Import (CSV)":
             st.markdown("#### Schritt 1: Vorlage & Upload")
             st.info("Das System benötigt ein Semikolon (;) als Trennzeichen (Standard bei deutschem Excel).")
-            pw_batch = st.text_input("Initial-Passwort für diesen Import festlegen", value="Start123!", key="pw_csv_batch")
+            pw_batch = st.text_input("Initial-Passwort für diesen Import festlegen", value="Start2026!Konto", key="pw_csv_batch")
             csv_template = """Rolle;Name;Klasse;Email;ID;Startbetrag
 Schüler;Max Mustermann;1a;;;10
 Schüler;Lisa Musterfrau;1a;;;0
@@ -2883,6 +2887,7 @@ Admin;Frau Sekretariat;;;;
                                             curr_name = str(row['Name']).strip()
                                             curr_name = normalize_text(curr_name)
                                             curr_email = str(row['Email']).strip().lower() if 'Email' in row and pd.notna(row['Email']) else ""
+                                            curr_klasse = str(row.get('Klasse', '')).strip() if pd.notna(row.get('Klasse', '')) else ""
                                             # Optionaler Startbetrag aus CSV
                                             startbetrag_val = 0.0
                                             if 'Startbetrag' in df_upload.columns:
@@ -2907,7 +2912,7 @@ Admin;Frau Sekretariat;;;;
                                                 existing_ids.add(this_id)
                                             else: this_id = ""
                                             
-                                            new_rows.append({"Rolle": r_rolle, "Name": curr_name, "Klasse": row['Klasse'] if 'Klasse' in row and pd.notna(row['Klasse']) else "", "ID": this_id, "Email": curr_email, "Zugangscode": generate_random_code(16), "Passwort": hashed_batch_pw, "Muss_Passwort_Aendern": "Ja"})
+                                            new_rows.append({"Rolle": r_rolle, "Name": curr_name, "Klasse": curr_klasse, "ID": this_id, "Email": curr_email, "Zugangscode": generate_random_code(16), "Passwort": hashed_batch_pw, "Muss_Passwort_Aendern": "Ja"})
                                             
                                             # Startbetrag als Einzahlung buchen (nur Schüler)
                                             
@@ -2987,8 +2992,9 @@ Admin;Frau Sekretariat;;;;
                 force_reset = st.checkbox("Benutzer muss Passwort beim nächsten Login ändern?", value=True)
                 
                 if st.form_submit_button("Passwort speichern"):
-                    if len(new_pw_admin) < 4:
-                        st.error("Passwort zu kurz.")
+                    is_secure, pw_msg = check_password_strength(new_pw_admin)
+                    if not is_secure:
+                        st.error(f"❌ {pw_msg}")
                     else:
                         # Email finden für DB Update
                         if admin_reset_user_password(sel_email_part, new_pw_admin, force_reset):
@@ -3248,9 +3254,12 @@ Admin;Frau Sekretariat;;;;
                     for i,r in todo.iterrows():
                         
                         mask = (
-                            (df_new['Klasse'] == r['Klasse']) &
-                            (df_new['Beschreibung'] == r['Beschreibung']) &
-                            (df_new['Status'] != 'Erledigt')
+                            (df_new['Klasse'].astype(str) == str(r['Klasse'])) &
+                            (df_new['Datum'].astype(str) == str(r['Datum'])) &
+                            (df_new['Beschreibung'].astype(str) == str(r['Beschreibung'])) &
+                            (df_new['Erfasst_Von'].astype(str) == str(r['Erfasst von'])) &
+                            (df_new['Ueberweisen_An'].astype(str) == str(r['Empfänger'])) &
+                            (df_new['Status'].astype(str).str.strip() == 'Offen')
                         )
                         
                         
@@ -3495,7 +3504,7 @@ Admin;Frau Sekretariat;;;;
                     if is_duplicate:
                         duplicates_count += 1; status_icon = "🔁 BEREITS GEBUCHT"
                     else:
-                        new_unique_bookings.append({"Datum": format_date_display(row['Datum']),"Zeitstempel": row['Zeitstempel'],"ID": sv_str,"Name": student_name if student_name != "⚠️ UNBEKANNT" else "Unbekannt","Klasse": student_class,"Beschreibung": row['Beschreibung'],"Betrag": row['Betrag'],"Erfasst_Von": "Bank-Import","Status": "Erledigt"})
+                        new_unique_bookings.append({"Datum": pd.to_datetime(row['Datum'], errors='raise', dayfirst=True).strftime('%Y-%m-%d'),"Zeitstempel": row['Zeitstempel'],"ID": sv_str,"Name": student_name if student_name != "⚠️ UNBEKANNT" else "Unbekannt","Klasse": student_class,"Beschreibung": row['Beschreibung'],"Betrag": row['Betrag'],"Erfasst_Von": "Bank-Import","Status": "Erledigt"})
                         status_icon = "✅ NEU"
                     preview_list.append({"Status": status_icon,"Datum": format_date_display(row['Datum']),"Name": student_name,"Betrag": row['Betrag'],"Beschreibung": row['Beschreibung']})
                 st.divider(); st.markdown(f"### 📊 Analyse-Ergebnis")
