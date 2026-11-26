@@ -756,8 +756,8 @@ def create_student_access_pdf(student, balance=0.0, iban="", bic="", recipient="
     return pdf.output(dest="S").encode("latin-1")
 
 
-def create_all_student_access_zip(students, bookings, classes):
-    """Erstellt pro Schüler ein separates PDF und bündelt alle Dateien als ZIP."""
+def create_all_student_access_zip(students, bookings, classes, full_stammdaten=None):
+    """Erstellt Schüler-PDFs und ein vollständiges CSV-Backup der aktuellen Tabellen."""
     out = io.BytesIO()
     booking_data = bookings.copy() if bookings is not None else pd.DataFrame()
     if not booking_data.empty:
@@ -773,6 +773,31 @@ def create_all_student_access_zip(students, bookings, classes):
 
     count = 0
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        # Wiederherstellungsdaten: letzter Stand unmittelbar vor dem Schuljahreswechsel.
+        backup_stamm = full_stammdaten.copy() if full_stammdaten is not None else students.copy()
+        backup_buch = bookings.copy() if bookings is not None else pd.DataFrame()
+        backup_klassen = classes.copy() if classes is not None else pd.DataFrame()
+        archive.writestr("_WIEDERHERSTELLUNG/Stammdaten.csv", backup_stamm.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"))
+        archive.writestr("_WIEDERHERSTELLUNG/Buchungen.csv", backup_buch.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"))
+        archive.writestr("_WIEDERHERSTELLUNG/Klassen.csv", backup_klassen.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"))
+        restore_info = f"""KLASSENKONTO - SICHERUNG VOR DEM SCHULJAHRESWECHSEL
+Erstellt: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+
+Enthaltene Tabellen:
+- Stammdaten.csv
+- Buchungen.csv
+- Klassen.csv
+
+Schnelle Wiederherstellung:
+1. Google-Tabelle öffnen.
+2. Beim passenden Blatt Datei > Importieren > Hochladen wählen.
+3. Die gleichnamige CSV-Datei importieren und das aktuelle Blatt ersetzen.
+4. Reihenfolge: Stammdaten, Klassen, Buchungen.
+
+Wichtig: Trennzeichen ist Semikolon; Zeichensatz ist UTF-8 mit BOM.
+"""
+        archive.writestr("_WIEDERHERSTELLUNG/README_Wiederherstellung.txt", restore_info.encode("utf-8"))
+
         for _, student in students.sort_values(["Klasse", "Name"]).iterrows():
             sid = str(student.get("ID", "")).replace(".0", "").strip().upper()
             info = class_lookup.get(str(student.get("Klasse", "")).strip(), {})
@@ -1301,12 +1326,23 @@ def perform_jahreswechsel(df_buch, df_stamm, action_map: dict, max_grade: int = 
 
         df_s2["Klasse"] = df_s2.apply(update_class_field, axis=1)
 
-        # 3. Klassenblatt anpassen. Austrittsklassen werden gelöscht, nicht archiviert.
-        df_k2 = df_k.loc[~df_k["Klasse"].map(class_key).isin(exit_classes)].copy()
-        df_k2["Klasse"] = df_k2["Klasse"].apply(
-            lambda value: promote_label(value) if class_key(value) in promote_classes else value
-        )
-        df_k2 = df_k2.drop_duplicates(subset=["Klasse"], keep="first")
+        # 3. Alle Kontozeilen im Blatt Klassen vollständig erhalten.
+        # Nur die Klassenbezeichnung rotiert: 1->2, 2->3, 3->4, 4->1.
+        # PTS a und PTS b bleiben unverändert.
+        df_k2 = df_k.copy()
+
+        def rotate_account_class(value):
+            current = norm_class(value)
+            if not current or class_key(current).startswith("PTS"):
+                return current
+            match = re.match(r"^([1-4])([A-Za-z].*)$", current)
+            if not match:
+                return current
+            grade = int(match.group(1))
+            suffix = match.group(2)
+            return f"{1 if grade == 4 else grade + 1}{suffix}"
+
+        df_k2["Klasse"] = df_k2["Klasse"].apply(rotate_account_class)
 
         # 4. Nur aktive Schüler erhalten ihren bisherigen Saldo als Startbuchung.
         active_students = df_s2[df_s2["Rolle"].astype(str).str.strip().str.lower().isin(["schüler", "schueler"])].copy()
@@ -3776,7 +3812,8 @@ Admin;Frau Sekretariat;;;;
                 st.warning("Keine Schüler in dieser Klasse gefunden.")
     elif s_menu == "Schuljahreswechsel":
         st.subheader("⚠️ Schuljahreswechsel (Klassen-Auswahl)")
-        st.error("ACHTUNG: Buchungen werden zurückgesetzt (nur Überträge bleiben), Klassen werden je Auswahl hochgestuft oder als Austritt entfernt. Vorher wird für jeden Schüler ein vollständiger PDF-Kontoauszug erstellt. IBANs im Klassenblatt bleiben erhalten.")
+        st.error("ACHTUNG: Buchungen werden zurückgesetzt; nur die Überträge bleiben im neuen Schuljahr erhalten.")
+        st.info("Im Blatt Klassen wird kein Konto gelöscht. PTS a und PTS b bleiben gleich. Die Konten rotieren 1→2, 2→3, 3→4 und 4→1, also z. B. 4a→1a, 4b→1b und 4c→1c.")
         
         st.markdown('---')
         
@@ -3790,7 +3827,7 @@ Admin;Frau Sekretariat;;;;
             c = str(cls).strip().replace(' ', '')
             if not c: return 'Keine'
             u = c.upper()
-            if u.startswith('PTS'): return 'Austritt'
+            if u.startswith('PTS'): return 'Keine'
             m = re.match(r'^([1-9])([A-Za-z])$', c)
             if m:
                 g = int(m.group(1))
@@ -3912,26 +3949,37 @@ Admin;Frau Sekretariat;;;;
             st.session_state['sjw_students_zip'] = b''
         if 'sjw_students_zip_name' not in st.session_state:
             st.session_state['sjw_students_zip_name'] = ''
+        if 'sjw_backup_downloaded' not in st.session_state:
+            st.session_state['sjw_backup_downloaded'] = False
 
         if st.button(
             f'📦 ZIP für alle {_sjw_count} Schüler jetzt erstellen',
             key='sjw_prepare_all_students_zip'
         ):
             with st.spinner(f'Erstelle {_sjw_count} PDFs mit Kontobewegungen und QR-Codes ...'):
-                _sjw_zip, _created_count = create_all_student_access_zip(_sjw_students, df_buch, df_klassen)
+                _sjw_zip, _created_count = create_all_student_access_zip(_sjw_students, df_buch, df_klassen, df_stamm)
                 st.session_state['sjw_students_zip'] = _sjw_zip
                 st.session_state['sjw_students_zip_name'] = f"Schuelerunterlagen_vor_Schuljahreswechsel_{datetime.now().strftime('%Y-%m-%d')}.zip"
                 st.session_state['sjw_students_zip_count'] = _created_count
+                st.session_state['sjw_backup_downloaded'] = False
             st.success(f'{_created_count} Schüler-PDFs wurden erstellt. Das ZIP kann jetzt heruntergeladen werden.')
 
         if st.session_state.get('sjw_students_zip'):
+            def _mark_sjw_backup_downloaded():
+                st.session_state['sjw_backup_downloaded'] = True
+
             st.download_button(
                 f"⬇️ Fertiges ZIP herunterladen ({st.session_state.get('sjw_students_zip_count', _sjw_count)} Schüler)",
                 data=st.session_state['sjw_students_zip'],
                 file_name=st.session_state.get('sjw_students_zip_name', 'Schuelerunterlagen.zip'),
                 mime='application/zip',
-                key='sjw_download_all_students_zip'
+                key='sjw_download_all_students_zip',
+                on_click=_mark_sjw_backup_downloaded
             )
+        if st.session_state.get('sjw_backup_downloaded'):
+            st.success('✅ Sicherungs-ZIP wurde heruntergeladen. Der Neustart ist freigeschaltet.')
+        else:
+            st.warning('🔒 Neustart gesperrt: Zuerst ZIP erstellen und herunterladen. Das ZIP enthält alle Schüler-PDFs sowie Stammdaten, Buchungen und Klassen zur Wiederherstellung.')
         st.caption('Das ZIP wird nur auf Klick erzeugt. Das Öffnen der Seite und der eigentliche Neustart erzeugen keine PDFs mehr.')
 
         # Bei Austritt wird der Endsaldo im PDF dokumentiert; ein Archiv-Saldo-Check entfällt.
@@ -3950,7 +3998,7 @@ Admin;Frau Sekretariat;;;;
                     st.dataframe(pd.DataFrame(prev.get('invalid_klassen')), use_container_width=True, hide_index=True)
         
         confirm = st.text_input("Zum Bestätigen 'NEUSTART' eingeben:")
-        run_disabled = (not prev.get('ok', True))
+        run_disabled = (not prev.get('ok', True)) or (not st.session_state.get('sjw_backup_downloaded', False))
         if st.button('Durchführen', type='primary', disabled=run_disabled):
             if confirm == 'NEUSTART':
                 with st.spinner('Schuljahreswechsel läuft… bitte warten'):
